@@ -119,6 +119,24 @@ app.use('/api/v1/prelude', preludeRouter);
 app.use('/prelude', preludeRouter);
 
 // Deep Health & Metrics Endpoints
+app.get('/health', (req, res) => {
+  res.json({
+    status: 'ok',
+    timestamp: new Date().toISOString(),
+    uptime: Math.round(process.uptime())
+  });
+});
+
+app.get('/ping', (req, res) => res.status(200).send('pong'));
+
+app.get('/api/v1/system/health', (req, res) => {
+  res.json({
+    status: 'ok',
+    timestamp: new Date().toISOString(),
+    uptime: Math.round(process.uptime())
+  });
+});
+
 app.get('/health/live', (req, res) => {
   res.json({
     status: 'ok',

@@ -167,13 +167,45 @@ export async function createBettingAccount(accountId, data) {
       !allowedPlatforms.includes('*') &&
       !allowedPlatforms.includes('ALL')
     ) {
+      // Resolve canonical platform ID from platform registry or input
+      const inputPlatformId = data.platformId || data.platform || null;
+      let canonicalPlatformId = inputPlatformId ? String(inputPlatformId).trim().toLowerCase() : null;
+
+      try {
+        const regRes = await client.query('SELECT id, display_name FROM platform_registry');
+        const normalizedDisplay = String(platformDisplayName).trim().toLowerCase();
+        const matched = regRes.rows.find((r) => {
+          const rId = String(r.id).trim().toLowerCase();
+          const rName = String(r.display_name).trim().toLowerCase();
+          return (
+            (canonicalPlatformId && rId === canonicalPlatformId) ||
+            rName === normalizedDisplay ||
+            normalizedDisplay.startsWith(rName) ||
+            normalizedDisplay.startsWith(rId)
+          );
+        });
+        if (matched) {
+          canonicalPlatformId = String(matched.id).trim().toLowerCase();
+        }
+      } catch {
+        // Fall back to lexical canonicalization if platform_registry is unreachable
+      }
+
       const normalizedPlatform = String(platformDisplayName).trim().toLowerCase();
       const canonPlatform = normalizedPlatform.replace(/[^a-z0-9]/g, '');
+
       const isAllowed = allowedPlatforms.some((p) => {
         const normAllowed = String(p).trim().toLowerCase();
         const canonAllowed = normAllowed.replace(/[^a-z0-9]/g, '');
-        return normAllowed === normalizedPlatform || (canonPlatform.length > 0 && canonPlatform === canonAllowed);
+        // 1. Direct canonical platform ID match
+        if (canonicalPlatformId && normAllowed === canonicalPlatformId) return true;
+        // 2. Exact normalized or alphanumeric match
+        if (normAllowed === normalizedPlatform || (canonPlatform.length > 0 && canonPlatform === canonAllowed)) return true;
+        // 3. Prefix match on alphanumeric display name (e.g. 'sportybetnigeria' starts with 'sportybet')
+        if (canonAllowed.length >= 3 && canonPlatform.startsWith(canonAllowed)) return true;
+        return false;
       });
+
       if (!isAllowed) {
         const err = new Error(`Platform "${platformDisplayName}" is not permitted by your current license tier`);
         // @ts-ignore

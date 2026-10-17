@@ -10,6 +10,18 @@ import {
 
 const router = Router();
 
+// GET /api/v1/system/health
+router.get('/health', (req, res) => {
+  res.json({
+    status: 'ok',
+    timestamp: new Date().toISOString(),
+    uptime: Math.round(process.uptime())
+  });
+});
+
+// GET /api/v1/system/ping
+router.get('/ping', (req, res) => res.status(200).send('pong'));
+
 // GET /api/v1/system/version
 router.get('/version', operatorAuth, async (req, res, next) => {
   try {
