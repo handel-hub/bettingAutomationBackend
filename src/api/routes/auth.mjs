@@ -51,15 +51,16 @@ router.post('/register', ipRateLimiter, authAccountRateLimiter, async (req, res,
     const payload = (req.body && req.body.payload && typeof req.body.payload === 'object') ? req.body.payload : req.body;
     const { email, password, name, machineId, protocolVersion, clientNonce } = payload || {};
 
-    if (!email || typeof email !== 'string' || !email.includes('@')) {
-      const err = /** @type {any} */ (new Error('A valid email address is required'));
+    const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+    if (!email || typeof email !== 'string' || !emailRegex.test(email.trim())) {
+      const err = /** @type {any} */ (new Error('A valid email address (e.g. operator@domain.com) is required'));
       err.status = 400;
       err.code = 'INVALID_EMAIL';
       throw err;
     }
 
     if (!password || typeof password !== 'string' || password.length < 8) {
-      const err = /** @type {any} */ (new Error('Password must be at least 8 characters'));
+      const err = /** @type {any} */ (new Error('Password must be at least 8 characters long'));
       err.status = 400;
       err.code = 'WEAK_PASSWORD';
       throw err;
@@ -96,13 +97,20 @@ router.post('/register', ipRateLimiter, authAccountRateLimiter, async (req, res,
       [accountId, operatorName]
     );
 
-    const authResult = await authenticate(
-      normalizedEmail,
-      password,
-      machineId || null,
-      protocolVersion || 2,
-      clientNonce || 'register_init'
-    );
+    let authResult;
+    try {
+      authResult = await authenticate(
+        normalizedEmail,
+        password,
+        machineId || null,
+        protocolVersion || 2,
+        clientNonce || 'register_init'
+      );
+    } catch (authErr) {
+      // Cleanup orphan account to ensure registration failures do not wedge the operator's email
+      await pool.query('DELETE FROM accounts WHERE account_id = $1', [accountId]).catch(() => {});
+      throw authErr;
+    }
 
     const responsePayload = {
       ...authResult,

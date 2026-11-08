@@ -101,8 +101,20 @@ export async function authenticate(email, password, machineId, protocolVersion, 
         const machine = machineRes.rows[0];
         actualMachineId = machine.machine_id;
 
-        // If machine was registered during cold-boot without an account, bind it now (enforce seat limit)
-        if (!machine.account_id) {
+        // If machine was registered during cold-boot without an account, or is being rebound to a new account upon operator sign-in/registration
+        if (!machine.account_id || machine.account_id !== account.account_id) {
+          // If machine was previously associated with another account, revoke any active sessions on it
+          if (machine.account_id && machine.account_id !== account.account_id) {
+            await client.query(
+              "UPDATE sessions SET status = 'REVOKED', updated_at = now() WHERE machine_id = $1 AND status = 'AUTHENTICATED'",
+              [actualMachineId]
+            );
+            await client.query(
+              "UPDATE authorizations SET status = 'REVOKED', updated_at = now() WHERE session_id IN (SELECT session_id FROM sessions WHERE machine_id = $1) AND status = 'VALID'",
+              [actualMachineId]
+            );
+          }
+
           // Row-lock account to prevent concurrent seat limit bypass (CAN-10)
           await client.query('SELECT account_id FROM accounts WHERE account_id = $1 FOR UPDATE', [account.account_id]);
 
@@ -128,22 +140,14 @@ export async function authenticate(email, password, machineId, protocolVersion, 
           }
 
           await client.query(
-            'UPDATE machines SET account_id = $1, updated_at = now() WHERE machine_id = $2',
+            "UPDATE machines SET account_id = $1, status = 'REGISTERED', updated_at = now() WHERE machine_id = $2",
             [account.account_id, actualMachineId]
           );
           await client.query(`
             INSERT INTO machine_session_states (account_id, machine_id, session_generation, authorization_revision, machine_generation)
             VALUES ($1, $2, 1, 1, 1)
-            ON CONFLICT (account_id, machine_id) DO UPDATE SET account_id = $1
+            ON CONFLICT (account_id, machine_id) DO UPDATE SET session_generation = machine_session_states.session_generation + 1
           `, [account.account_id, actualMachineId]);
-        } else if (machine.account_id !== account.account_id) {
-          // Machine belongs to another account
-          const err = new Error('MACHINE_REVOKED');
-          // @ts-ignore
-          err.status = 403;
-          // @ts-ignore
-          err.code = 'MACHINE_REVOKED';
-          throw err;
         }
 
         // 3. Advance generation exactly once (locks machine_session_states before sessions to prevent deadlock)

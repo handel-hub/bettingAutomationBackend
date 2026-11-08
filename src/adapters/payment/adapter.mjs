@@ -89,10 +89,15 @@ export function initializePaymentAdapter(providerOrSecretKey, options = {}) {
             // Fallback
           }
           
+          let sanitizedReturnUrl = returnUrl;
+          if (typeof sanitizedReturnUrl === 'string' && sanitizedReturnUrl.includes('127.0.0.1')) {
+            sanitizedReturnUrl = sanitizedReturnUrl.replace('127.0.0.1', 'localhost');
+          }
+
           const response = await paystack.transaction.initialize({
             email,
             amount,
-            callback_url: returnUrl,
+            callback_url: sanitizedReturnUrl,
             metadata: {
               account_id: accountId,
               plan_id: planId,

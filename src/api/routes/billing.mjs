@@ -28,6 +28,29 @@ router.get('/', operatorAuth, async (req, res, next) => {
   }
 });
 
+// GET /api/v1/billing/complete - Desktop payment completion landing
+router.get('/complete', (req, res) => {
+  res.type('html').send(`<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Payment Complete</title>
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #0c0d12; color: #f0f2f5; display: flex; align-items: center; justify-content: center; height: 100vh; margin: 0; text-align: center; }
+    .card { background: #161822; border: 1px solid #282c3f; border-radius: 12px; padding: 32px 48px; }
+    h2 { color: #00d664; margin-top: 0; }
+    p { color: #8a90a5; font-size: 14px; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h2>Payment Authorized</h2>
+    <p>Returning to SportyBet Multiview Workstation...</p>
+  </div>
+</body>
+</html>`);
+});
+
 // GET /api/v1/billing/plans - Dynamic Server-Driven Subscription Plans Catalog (CNT-BILL-PLANS-01)
 router.get('/plans', async (req, res, next) => {
   try {
@@ -194,9 +217,15 @@ async function handleVerify(req, res, next) {
 
       const pool = getPool();
 
-      // 4. Verify tx.data?.customer?.email against the authenticated account's email
+      // 4. Fallback tenant isolation guard: If metadata, checkout binding, and tx_ref lacked account_id, enforce customer email match
+      const hasAuthoritativeAccountBinding = Boolean(
+        (txMeta.account_id && txMeta.account_id === accountId) ||
+        (boundCheckout && boundCheckout.accountId === accountId) ||
+        (embeddedAccId && embeddedAccId.toLowerCase() === String(accountId).toLowerCase())
+      );
+
       const txCustomerEmail = tx.data?.customer?.email ? String(tx.data.customer.email).trim().toLowerCase() : null;
-      if (txCustomerEmail) {
+      if (!hasAuthoritativeAccountBinding && txCustomerEmail) {
         const accRes = await pool.query('SELECT email FROM accounts WHERE account_id = $1', [accountId]);
         const callerEmail = accRes.rows[0]?.email ? String(accRes.rows[0].email).trim().toLowerCase() : null;
         if (callerEmail && txCustomerEmail !== callerEmail) {

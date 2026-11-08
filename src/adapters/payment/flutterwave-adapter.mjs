@@ -103,11 +103,18 @@ export class FlutterwaveAdapter {
       throw new Error('FlutterwaveAdapter mock checkout URL generation is forbidden: secretKey is missing or uses a mock placeholder outside NODE_ENV=test with ALLOW_TEST_PAYMENT_STUB=true');
     }
 
+    // Defense-in-depth: Cloudflare WAF on api.flutterwave.com flags raw IP literals (127.0.0.1) as SSRF.
+    // Normalize loopback IP literals to 'localhost' while leaving public domains untouched.
+    let sanitizedReturnUrl = returnUrl;
+    if (typeof sanitizedReturnUrl === 'string' && sanitizedReturnUrl.includes('127.0.0.1')) {
+      sanitizedReturnUrl = sanitizedReturnUrl.replace('127.0.0.1', 'localhost');
+    }
+
     const payload = {
       tx_ref: txRef,
       amount,
       currency: 'NGN',
-      redirect_url: returnUrl,
+      redirect_url: sanitizedReturnUrl,
       meta: {
         account_id: accountId,
         plan_id: planId,
@@ -131,7 +138,7 @@ export class FlutterwaveAdapter {
           'Content-Type': 'application/json'
         },
         body: JSON.stringify(payload),
-        signal: AbortSignal.timeout(7000)
+        signal: AbortSignal.timeout(Number(process.env.FLW_TIMEOUT_MS) || 15000)
       });
     } catch (fetchErr) {
       const elapsed = performance.now() - start;
@@ -162,6 +169,17 @@ export class FlutterwaveAdapter {
 
     if (!res.ok) {
       const errText = await res.text();
+      const contentType = res.headers.get('content-type') || '';
+
+      // Guard against raw HTML error pages from Cloudflare, reverse proxies, or edge WAFs
+      if (contentType.includes('text/html') || errText.trim().startsWith('<')) {
+        const titleMatch = errText.match(/<title>([^<]+)<\/title>/i);
+        const rayMatch = errText.match(/Cloudflare Ray ID:\s*<strong>([^<]+)<\/strong>/i) || errText.match(/cf-ray:\s*([^\s<]+)/i);
+        const title = titleMatch ? titleMatch[1].trim() : 'Firewall / Edge Block';
+        const rayId = rayMatch ? ` (Ray ID: ${rayMatch[1].trim()})` : (res.headers.get('cf-ray') ? ` (Ray ID: ${res.headers.get('cf-ray')})` : '');
+        throw new Error(`Flutterwave payments API error HTTP_${res.status}: Edge gateway blocked request with "${title}"${rayId}. Verify network access and callback URL.`);
+      }
+
       throw new Error(`Flutterwave payments API error HTTP_${res.status}: ${errText}`);
     }
 
@@ -255,7 +273,7 @@ export class FlutterwaveAdapter {
           'Authorization': `Bearer ${this.secretKey}`,
           'Content-Type': 'application/json'
         },
-        signal: AbortSignal.timeout(7000)
+        signal: AbortSignal.timeout(Number(process.env.FLW_TIMEOUT_MS) || 15000)
       });
     } catch (fetchErr) {
       const elapsed = performance.now() - start;
