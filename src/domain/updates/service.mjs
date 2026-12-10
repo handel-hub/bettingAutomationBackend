@@ -1,49 +1,9 @@
 // @ts-check
-import { S3Client, GetObjectCommand, HeadObjectCommand } from '@aws-sdk/client-s3';
-import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { getPool } from '../../persistence/connection.mjs';
+import { getPresignedDownloadUrl, headObject } from '../../adapters/storage/r2.mjs';
 
-const PRESIGN_EXPIRES_SECONDS = 900; // 15 minutes
-
-function createR2Client() {
-  const accountId = process.env.R2_ACCOUNT_ID;
-  const accessKeyId = process.env.R2_ACCESS_KEY_ID;
-  const secretAccessKey = process.env.R2_SECRET_ACCESS_KEY;
-  if (!accountId || !accessKeyId || !secretAccessKey) {
-    throw new Error('R2 storage credentials (R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY) are not configured.');
-  }
-  return new S3Client({
-    region: 'auto',
-    endpoint: `https://${accountId}.r2.cloudflarestorage.com`,
-    credentials: { accessKeyId, secretAccessKey },
-  });
-}
-
-/**
- * Generates a short-lived presigned GET URL for a private R2/S3 release object.
- * @param {string} objectKey
- * @param {object} [deps]
- */
-export async function generatePresignedDownloadUrl(objectKey, deps = {}) {
-  const bucket = deps.bucket || process.env.R2_BUCKET;
-  if (!bucket) throw new Error('R2_BUCKET is not configured.');
-  const client = deps.s3Client || createR2Client();
-  const signUrl = deps.getSignedUrl || getSignedUrl;
-  const cmd = new GetObjectCommand({ Bucket: bucket, Key: objectKey });
-  return signUrl(client, cmd, { expiresIn: deps.expiresIn || PRESIGN_EXPIRES_SECONDS });
-}
-
-/**
- * Verifies that an artifact exists in R2/S3 before registering a release.
- * @param {string} objectKey
- * @param {object} [deps]
- */
-export async function verifyArtifactExists(objectKey, deps = {}) {
-  const bucket = deps.bucket || process.env.R2_BUCKET;
-  if (!bucket) throw new Error('R2_BUCKET is not configured.');
-  const client = deps.s3Client || createR2Client();
-  await client.send(new HeadObjectCommand({ Bucket: bucket, Key: objectKey }));
-}
+export const generatePresignedDownloadUrl = getPresignedDownloadUrl;
+export const verifyArtifactExists = headObject;
 
 /**
  * Formats an electron-updater compatible latest.yml YAML string.
