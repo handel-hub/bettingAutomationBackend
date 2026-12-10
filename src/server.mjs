@@ -32,6 +32,7 @@ import platformsRouter from './api/routes/platforms.mjs';
 import telemetryRouter from './api/routes/telemetry.mjs';
 import preludeRouter from './api/routes/prelude.mjs';
 import updatesRouter from './api/routes/updates.mjs';
+import injectorsRouter from './api/routes/injectors.mjs';
 import { initWebSocketServer, closeWebSocketServer } from './websocket/server.mjs';
 import { startWorker, stopWorker } from './outbox/worker.mjs';
 import { initializeJobs } from './jobs/index.mjs';
@@ -119,6 +120,7 @@ app.use('/telemetry', telemetryRouter);
 app.use('/api/v1/prelude', preludeRouter);
 app.use('/prelude', preludeRouter);
 app.use('/api/v1/updates', updatesRouter);
+app.use('/api/v1/injectors', injectorsRouter);
 
 // Deep Health & Metrics Endpoints
 app.get('/health', (req, res) => {
