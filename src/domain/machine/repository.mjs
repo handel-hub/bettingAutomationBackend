@@ -120,21 +120,56 @@ export async function createSessionState(client, accountId, machineId) {
 }
 
 /**
- * Enforces account seat limits with smart dormancy reclamation.
- * If the account is at or above capacity, reclaims eligible inactive/dormant machines.
- * A machine is eligible for reclamation if:
- * 1. It belongs to accountId and status != 'REVOKED'.
- * 2. It is not the machine currently being bound/authenticated.
- * 3. It currently has NO active unexpired session (sessions.status = 'AUTHENTICATED' AND expires_at > now()).
- * 4. It currently has NO active unexpired authorization lease (authorizations.status = 'VALID' AND expires_at > now()).
- * 5. EITHER it was explicitly logged out OR its last activity is older than dormancyInterval (default: 1 hour).
+ * Revokes a batch of machines along with their active sessions and authorizations,
+ * and increments machine/session generations.
+ * @param {import('pg').PoolClient | import('pg').Pool} runner
+ * @param {string[]} machineIds
+ * @returns {Promise<void>}
+ */
+async function revokeMachinesBatch(runner, machineIds) {
+  if (!machineIds || machineIds.length === 0) return;
+
+  await runner.query(`
+    UPDATE machines
+    SET status = 'REVOKED', revoked_at = now()
+    WHERE machine_id = ANY($1::uuid[])
+  `, [machineIds]);
+
+  await runner.query(`
+    UPDATE sessions
+    SET status = 'REVOKED', updated_at = now()
+    WHERE machine_id = ANY($1::uuid[]) AND status = 'AUTHENTICATED'
+  `, [machineIds]);
+
+  await runner.query(`
+    UPDATE authorizations
+    SET status = 'REVOKED', updated_at = now()
+    WHERE session_id IN (SELECT session_id FROM sessions WHERE machine_id = ANY($1::uuid[]))
+      AND status = 'VALID'
+  `, [machineIds]);
+
+  await runner.query(`
+    UPDATE machine_session_states
+    SET session_generation = session_generation + 1,
+        machine_generation = machine_generation + 1,
+        updated_at = now()
+    WHERE machine_id = ANY($1::uuid[])
+  `, [machineIds]);
+}
+
+/**
+ * Enforces account seat limits with dormancy reclamation followed by silent FIFO eviction.
+ * If the account is at or above capacity:
+ * 1. Reclaims eligible inactive/dormant/logged-out machines first.
+ * 2. If still at capacity, silently evicts the oldest active seat(s) in FIFO order
+ *    (by last_verified_at / updated_at / created_at ASC) so new logins never hit a dead-end.
  * 
  * @param {import('pg').PoolClient | import('pg').Pool} client
  * @param {string} accountId
  * @param {number} maxMachines
  * @param {string | null} [excludeMachineId]
  * @param {string} [dormancyInterval='1 hour']
- * @returns {Promise<{ allowed: boolean, activeCount: number, reclaimedCount: number }>}
+ * @returns {Promise<{ allowed: boolean, activeCount: number, reclaimedCount: number, evictedMachineIds: string[] }>}
  */
 export async function enforceSeatLimitWithDormancyReclamation(
   client,
@@ -152,12 +187,12 @@ export async function enforceSeatLimitWithDormancyReclamation(
   let activeCount = Number(countRes.rows[0]?.count || 0);
 
   if (activeCount < maxMachines) {
-    return { allowed: true, activeCount, reclaimedCount: 0 };
+    return { allowed: true, activeCount, reclaimedCount: 0, evictedMachineIds: [] };
   }
 
   const excess = activeCount - maxMachines + 1;
 
-  // Find candidate dormant machines
+  // 1. Prefer reclaiming dormant / logged-out machines first
   const dormantRes = await runner.query(`
     SELECT m.machine_id
     FROM machines m
@@ -186,38 +221,42 @@ export async function enforceSeatLimitWithDormancyReclamation(
           LIMIT 1
         ) = 'LOGGED_OUT'
       )
-    ORDER BY COALESCE(m.last_verified_at, m.updated_at, m.created_at) ASC
+    ORDER BY COALESCE(m.last_verified_at, m.updated_at, m.created_at) ASC, m.machine_id ASC
     LIMIT $4
   `, [accountId, excludeMachineId, dormancyInterval, excess]);
 
   const machinesToRevoke = dormantRes.rows.map(r => r.machine_id);
+  const remainingNeeded = excess - machinesToRevoke.length;
 
-  if (machinesToRevoke.length >= excess) {
-    await runner.query(`
-      UPDATE machines
-      SET status = 'REVOKED', revoked_at = now()
-      WHERE machine_id = ANY($1::uuid[])
-    `, [machinesToRevoke]);
+  // 2. Silent FIFO eviction of oldest active seat(s) if still at capacity
+  if (remainingNeeded > 0) {
+    const fifoRes = await runner.query(`
+      SELECT m.machine_id
+      FROM machines m
+      WHERE m.account_id = $1
+        AND m.status != 'REVOKED'
+        AND ($2::uuid IS NULL OR m.machine_id != $2)
+        AND NOT (m.machine_id = ANY($3::uuid[]))
+      ORDER BY COALESCE(m.last_verified_at, m.updated_at, m.created_at) ASC, m.machine_id ASC
+      LIMIT $4
+    `, [accountId, excludeMachineId, machinesToRevoke, remainingNeeded]);
 
-    await runner.query(`
-      UPDATE sessions
-      SET status = 'REVOKED'
-      WHERE machine_id = ANY($1::uuid[]) AND status = 'AUTHENTICATED'
-    `, [machinesToRevoke]);
-
-    await runner.query(`
-      UPDATE machine_session_states
-      SET session_generation = session_generation + 1,
-          machine_generation = machine_generation + 1,
-          updated_at = now()
-      WHERE machine_id = ANY($1::uuid[])
-    `, [machinesToRevoke]);
-
-    activeCount -= machinesToRevoke.length;
-    return { allowed: true, activeCount, reclaimedCount: machinesToRevoke.length };
+    for (const row of fifoRes.rows) {
+      machinesToRevoke.push(row.machine_id);
+    }
   }
 
-  return { allowed: false, activeCount, reclaimedCount: machinesToRevoke.length };
+  if (machinesToRevoke.length > 0) {
+    await revokeMachinesBatch(runner, machinesToRevoke);
+    activeCount -= machinesToRevoke.length;
+  }
+
+  return {
+    allowed: activeCount < maxMachines,
+    activeCount,
+    reclaimedCount: machinesToRevoke.length,
+    evictedMachineIds: machinesToRevoke
+  };
 }
 
 /**

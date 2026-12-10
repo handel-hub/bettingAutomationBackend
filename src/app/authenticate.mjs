@@ -79,6 +79,7 @@ export async function authenticate(email, password, machineId, protocolVersion, 
     let actualMachineId = null;
     let license = null;
     let capabilities = [];
+    let evictedMachineIds = [];
 
     if (machineId) {
       const machineRes = await client.query(
@@ -137,6 +138,9 @@ export async function authenticate(email, password, machineId, protocolVersion, 
             // @ts-ignore
             err.code = 'SEAT_LIMIT_EXCEEDED';
             throw err;
+          }
+          if (seatCheck.evictedMachineIds?.length) {
+            evictedMachineIds.push(...seatCheck.evictedMachineIds);
           }
 
           await client.query(
@@ -263,12 +267,25 @@ export async function authenticate(email, password, machineId, protocolVersion, 
       nonceValidated: true,
       license: signedLicense,
       capabilities,
-      graceToken
+      graceToken,
+      _evictedMachineIds: evictedMachineIds
     };
   });
 
   if (txResult && txResult._authFailedError) {
     throw txResult._authFailedError;
+  }
+
+  if (txResult && Array.isArray(txResult._evictedMachineIds) && txResult._evictedMachineIds.length > 0) {
+    try {
+      const { closeWebSocketsForTarget } = await import('../websocket/server.mjs');
+      for (const evictedId of txResult._evictedMachineIds) {
+        closeWebSocketsForTarget({ machineId: evictedId });
+      }
+    } catch {}
+    delete txResult._evictedMachineIds;
+  } else if (txResult) {
+    delete txResult._evictedMachineIds;
   }
 
   return txResult;

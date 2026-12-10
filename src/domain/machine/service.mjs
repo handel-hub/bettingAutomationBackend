@@ -19,8 +19,9 @@ import {
  * @returns {Promise<any>}
  */
 export async function register(installationId, publicKeyHex, descriptor, selfSignature, authenticatedSessionId = null) {
-  return withTransaction('READ COMMITTED', async (client) => {
+  const txResult = await withTransaction('READ COMMITTED', async (client) => {
     let accountId = null;
+    let evictedMachineIds = [];
 
     // 1. If authenticatedSessionId provided, resolve account_id
     if (authenticatedSessionId) {
@@ -126,6 +127,9 @@ export async function register(installationId, publicKeyHex, descriptor, selfSig
         err.status = 403;
         throw err;
       }
+      if (seatCheck.evictedMachineIds?.length) {
+        evictedMachineIds.push(...seatCheck.evictedMachineIds);
+      }
     }
     
     // 6. Insert machine
@@ -141,8 +145,19 @@ export async function register(installationId, publicKeyHex, descriptor, selfSig
       await createSessionState(client, accountId, newMachine.machine_id);
     }
     
-    return newMachine;
+    return { newMachine, evictedMachineIds };
   });
+
+  if (txResult.evictedMachineIds.length > 0) {
+    try {
+      const { closeWebSocketsForTarget } = await import('../../websocket/server.mjs');
+      for (const evictedId of txResult.evictedMachineIds) {
+        closeWebSocketsForTarget({ machineId: evictedId });
+      }
+    } catch {}
+  }
+
+  return txResult.newMachine;
 }
 
 /**

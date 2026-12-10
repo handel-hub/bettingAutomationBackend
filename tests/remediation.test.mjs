@@ -619,18 +619,18 @@ test('Audit Remediation Verification Suite (12 Core Scenarios)', async (t) => {
       VALUES ($1, $2, NULL, 'pub_anon', 'REGISTERED', '{"hostname":"remediation-test"}'::jsonb)
     `, [anonMachineId, `inst_anon_${Date.now()}`]);
 
-    // Attempt to authenticate / bind the anonymous machine -> Must fail with SEAT_LIMIT_EXCEEDED
+    // Attempt to authenticate / bind the anonymous machine -> FIFO evicts oldest seat and binds new machine
     const { authenticate } = await import('../src/app/authenticate.mjs');
-    await assert.rejects(async () => {
-      await authenticate(email, password, anonMachineId, 2, 'nonce-can10');
-    }, (err) => {
-      assert.ok(err.message.includes('SEAT_LIMIT_EXCEEDED') || err.code === 'SEAT_LIMIT_EXCEEDED');
-      return true;
-    });
+    const authRes = await authenticate(email, password, anonMachineId, 2, 'nonce-can10');
+    assert.strictEqual(authRes.status, 'AUTHENTICATED');
 
-    // Verify the machine is still NOT bound
-    const checkRes = await pool.query('SELECT account_id FROM machines WHERE machine_id = $1', [anonMachineId]);
-    assert.strictEqual(checkRes.rows[0].account_id, null);
+    // Verify oldest machine was evicted (REVOKED) and new machine is now bound to account
+    const oldCheck = await pool.query('SELECT status FROM machines WHERE machine_id = $1', [boundMachineId]);
+    assert.strictEqual(oldCheck.rows[0].status, 'REVOKED');
+
+    const checkRes = await pool.query('SELECT account_id, status FROM machines WHERE machine_id = $1', [anonMachineId]);
+    assert.strictEqual(checkRes.rows[0].account_id, accId);
+    assert.strictEqual(checkRes.rows[0].status, 'REGISTERED');
   });
 });
 
