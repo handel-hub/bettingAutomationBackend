@@ -97,37 +97,158 @@ router.post('/register', ipRateLimiter, authAccountRateLimiter, async (req, res,
       [accountId, operatorName]
     );
 
-    let authResult;
-    try {
-      authResult = await authenticate(
-        normalizedEmail,
-        password,
-        machineId || null,
-        protocolVersion || 2,
-        clientNonce || 'register_init'
-      );
-    } catch (authErr) {
-      // Cleanup orphan account to ensure registration failures do not wedge the operator's email
-      await pool.query('DELETE FROM accounts WHERE account_id = $1', [accountId]).catch(() => {});
-      throw authErr;
-    }
+    const { generateAndSendOtp, OTP_PURPOSES } = await import('../../domain/otp/service.mjs');
+    await generateAndSendOtp({
+      accountId,
+      email: normalizedEmail,
+      purpose: OTP_PURPOSES.VERIFY_EMAIL
+    });
 
-    const responsePayload = {
-      ...authResult,
-      nonceValidated: true
-    };
-
-    const generationNum = Number(authResult.sessionGeneration || 1);
-    const signedResponse = await buildEnvelope(responsePayload, generationNum);
-
-    console.log(`✓ [Auth] Operator "${normalizedEmail}" registered & logged in (Account: ${accountId}, Session: ${authResult.sessionId})`);
+    console.log(`✓ [Auth] Operator "${normalizedEmail}" registered (Account: ${accountId}, Email verification pending)`);
 
     res.status(201).json({
-      ...signedResponse,
-      ...responsePayload
+      accountId,
+      email: normalizedEmail,
+      emailVerified: false,
+      verificationRequired: true
     });
   } catch (err) {
     next(err);
+  }
+});
+
+router.post('/verify-email/request', ipRateLimiter, authAccountRateLimiter, async (req, res, next) => {
+  try {
+    const payload = (req.body && req.body.payload && typeof req.body.payload === 'object') ? req.body.payload : req.body;
+    const rawEmail = payload?.email;
+    if (!rawEmail || typeof rawEmail !== 'string') {
+      return res.status(400).json({ error: { code: 'INVALID_EMAIL', message: 'Valid email is required' } });
+    }
+    const normalizedEmail = rawEmail.trim().toLowerCase();
+    const { getPool } = await import('../../persistence/connection.mjs');
+    const pool = getPool();
+    const accRes = await pool.query(
+      'SELECT account_id, email, email_verified_at FROM accounts WHERE LOWER(email) = $1',
+      [normalizedEmail]
+    );
+
+    if (accRes.rows.length > 0 && !accRes.rows[0].email_verified_at) {
+      const { generateAndSendOtp, OTP_PURPOSES } = await import('../../domain/otp/service.mjs');
+      await generateAndSendOtp({
+        accountId: accRes.rows[0].account_id,
+        email: normalizedEmail,
+        purpose: OTP_PURPOSES.VERIFY_EMAIL
+      });
+    }
+
+    return res.status(200).json({ sent: true });
+  } catch (err) {
+    return next(err);
+  }
+});
+
+router.post('/verify-email/confirm', ipRateLimiter, authAccountRateLimiter, async (req, res, next) => {
+  try {
+    const payload = (req.body && req.body.payload && typeof req.body.payload === 'object') ? req.body.payload : req.body;
+    const { email, code } = payload || {};
+    if (!email || !code) {
+      return res.status(400).json({ error: { code: 'VALIDATION_ERROR', message: 'email and code are required' } });
+    }
+
+    const { verifyAndConsumeOtp, OTP_PURPOSES } = await import('../../domain/otp/service.mjs');
+    const { accountId } = await verifyAndConsumeOtp({
+      email: String(email),
+      purpose: OTP_PURPOSES.VERIFY_EMAIL,
+      code: String(code)
+    });
+
+    const { getPool } = await import('../../persistence/connection.mjs');
+    const pool = getPool();
+    await pool.query(
+      `UPDATE accounts
+       SET email_verified_at = COALESCE(email_verified_at, now()),
+           updated_at = now()
+       WHERE account_id = $1`,
+      [accountId]
+    );
+
+    return res.status(200).json({ verified: true, accountId });
+  } catch (err) {
+    return next(err);
+  }
+});
+
+router.post('/forgot-password', ipRateLimiter, authAccountRateLimiter, async (req, res, next) => {
+  try {
+    const payload = (req.body && req.body.payload && typeof req.body.payload === 'object') ? req.body.payload : req.body;
+    const rawEmail = payload?.email;
+    if (!rawEmail || typeof rawEmail !== 'string') {
+      return res.status(400).json({ error: { code: 'INVALID_EMAIL', message: 'Valid email is required' } });
+    }
+
+    const normalizedEmail = rawEmail.trim().toLowerCase();
+    const { getPool } = await import('../../persistence/connection.mjs');
+    const pool = getPool();
+    const accRes = await pool.query(
+      `SELECT account_id, email FROM accounts WHERE LOWER(email) = $1 AND status = 'ACTIVE'`,
+      [normalizedEmail]
+    );
+
+    if (accRes.rows.length > 0) {
+      const { generateAndSendOtp, OTP_PURPOSES } = await import('../../domain/otp/service.mjs');
+      await generateAndSendOtp({
+        accountId: accRes.rows[0].account_id,
+        email: normalizedEmail,
+        purpose: OTP_PURPOSES.RESET_PASSWORD
+      });
+    }
+
+    return res.status(200).json({
+      message: 'If an account exists for that email, a password recovery code has been sent.'
+    });
+  } catch (err) {
+    return next(err);
+  }
+});
+
+router.post('/reset-password', ipRateLimiter, authAccountRateLimiter, async (req, res, next) => {
+  try {
+    const payload = (req.body && req.body.payload && typeof req.body.payload === 'object') ? req.body.payload : req.body;
+    const { email, code, newPassword } = payload || {};
+    if (!email || !code || !newPassword || typeof newPassword !== 'string' || newPassword.length < 8) {
+      return res.status(400).json({
+        error: { code: 'VALIDATION_ERROR', message: 'email, code, and newPassword (min 8 chars) are required' }
+      });
+    }
+
+    const { verifyAndConsumeOtp, OTP_PURPOSES } = await import('../../domain/otp/service.mjs');
+    const { accountId, email: verifiedEmail } = await verifyAndConsumeOtp({
+      email: String(email),
+      purpose: OTP_PURPOSES.RESET_PASSWORD,
+      code: String(code)
+    });
+
+    const { hashPassword } = await import('../../crypto/hashing.mjs');
+    const { withTransaction } = await import('../../persistence/transaction.mjs');
+    const passwordHash = await hashPassword(newPassword);
+
+    await withTransaction('READ COMMITTED', async (client) => {
+      await client.query(
+        `UPDATE accounts SET credentials_hash = $2, updated_at = now() WHERE account_id = $1`,
+        [accountId, passwordHash]
+      );
+      await client.query(
+        `UPDATE sessions SET status = 'REVOKED' WHERE account_id = $1 AND status IN ('AUTHENTICATED', 'PARTIAL')`,
+        [accountId]
+      );
+    });
+
+    const { sendPasswordChangedNotice } = await import('../../domain/email/service.mjs');
+    await sendPasswordChangedNotice({ to: verifiedEmail }).catch(() => {});
+
+    return res.status(200).json({ reset: true });
+  } catch (err) {
+    return next(err);
   }
 });
 

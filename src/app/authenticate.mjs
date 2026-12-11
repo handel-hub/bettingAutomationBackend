@@ -69,6 +69,13 @@ export async function authenticate(email, password, machineId, protocolVersion, 
     if (account.lockout_count > 0) {
       await updateAccountLockout(client, account.account_id, 0, null);
     }
+
+    if (!account.email_verified_at) {
+      const err = /** @type {any} */ (new Error('Email address must be verified before signing in'));
+      err.status = 403;
+      err.code = 'EMAIL_NOT_VERIFIED';
+      return { _authFailedError: err };
+    }
     
     let sessionId = null;
     let authRecordId = null;
