@@ -7,7 +7,7 @@ const emailLogger = rootLogger.child({ component: 'EmailService' });
 function getEmailConfig() {
   return {
     apiKey: process.env.RESEND_API_KEY || '',
-    from: process.env.EMAIL_FROM || 'HANDEL <noreply@handel.local>',
+    from: process.env.EMAIL_FROM || 'HANDEL <noreply@notification.handel.bid>',
     nodeEnv: process.env.NODE_ENV || 'development'
   };
 }
@@ -19,7 +19,7 @@ function getEmailConfig() {
  * @param {{ sendFn?: typeof sendViaResend }} [deps]
  * @returns {Promise<{ accepted: boolean, messageId: string | null, stubbed?: boolean }>}
  */
-async function dispatchEmail(payload, deps = {}) {
+export async function dispatchEmail(payload, deps = {}) {
   const { apiKey, from, nodeEnv } = getEmailConfig();
   const sendFn = deps.sendFn || sendViaResend;
 

@@ -33,7 +33,7 @@ export const configSchema = z.object({
   ALLOW_TEST_PROVISIONING: z.enum(['true', 'false']).optional().default('false'),
   AUTO_SEED_TEST_DATA: z.enum(['true', 'false']).optional().default('false'),
   RESEND_API_KEY: z.string().min(1).optional(),
-  EMAIL_FROM: z.string().min(1).optional().default('HANDEL <noreply@handel.local>'),
+  EMAIL_FROM: z.string().min(1).optional().default('HANDEL <noreply@notification.handel.bid>'),
   OTP_HMAC_SECRET: z.string().optional().default('default_dev_otp_hmac_secret_32_bytes_long')
 }).superRefine((val, ctx) => {
   if (val.NODE_ENV === 'production') {
