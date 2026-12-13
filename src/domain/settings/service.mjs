@@ -172,11 +172,18 @@ export async function processSettingsIntent(accountId, intent, context = {}) {
         WHERE account_id = $2
       `, [normalizedEmail, accountId]);
 
+      const { generateAndSendOtp, OTP_PURPOSES } = await import('../otp/service.mjs');
+      await generateAndSendOtp({
+        accountId,
+        email: normalizedEmail,
+        purpose: OTP_PURPOSES.VERIFY_EMAIL
+      });
+
       return {
         requestId,
         status: 'ACCEPTED',
         section: 'PROFILE',
-        message: `Verification link sent to ${normalizedEmail}`,
+        message: `Verification code sent to ${normalizedEmail}`,
         data: { pendingEmail: normalizedEmail }
       };
     }
@@ -374,6 +381,17 @@ export async function processSettingsIntent(accountId, intent, context = {}) {
         return { requestId, status: 'CHALLENGE_FAILED', section: 'SECURITY', message: 'Incorrect password confirmation' };
       }
 
+      const activeSubRes = await pool.query(
+        `SELECT 1 FROM subscriptions WHERE account_id = $1 AND status IN ('ACTIVE', 'PAST_DUE') LIMIT 1`,
+        [accountId]
+      );
+      if (activeSubRes.rows.length > 0) {
+        const err = new Error('Active subscription must be cancelled before deleting your account');
+        err.statusCode = 409;
+        err.code = 'CONFLICT';
+        throw err;
+      }
+
       const deletionDate = new Date(Date.now() + 14 * 86400000).toISOString();
       await pool.query(`
         UPDATE operator_settings
@@ -388,8 +406,7 @@ export async function processSettingsIntent(accountId, intent, context = {}) {
         SET status = 'REVOKED'
         WHERE account_id = $1
           AND status = 'AUTHENTICATED'
-          AND ($2::uuid IS NULL OR session_id != $2)
-      `, [accountId, currentSessionId]);
+      `, [accountId]);
 
       try {
         const { closeWebSocketsForTarget } = await import('../../websocket/server.mjs');

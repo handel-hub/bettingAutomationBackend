@@ -23,6 +23,62 @@ router.post('/channels', requireAdmin('SUPER_ADMIN'), async (req, res, next) => 
   }
 });
 
+// POST /api/v1/support/tickets - Create ticket (supports both authenticated and guest /contact)
+router.post('/tickets', async (req, res, next) => {
+  try {
+    const authHeader = req.headers.authorization || req.headers['x-session-id'];
+    let accountId = null;
+    if (authHeader) {
+      try {
+        await new Promise((resolve, reject) => {
+          operatorAuth(req, res, (err) => (err ? reject(err) : resolve()));
+        });
+        accountId = req.accountId || req.auth?.accountId || null;
+      } catch {
+        // Allow unauthenticated guest submission when no valid session is attached
+      }
+    }
+
+    const { email, topic, subject, category, message, receiptNumber } = req.body || {};
+    if (!message || (!accountId && !email)) {
+      return res.status(400).json({
+        error: { code: 'VALIDATION', message: 'email and message are required' },
+      });
+    }
+
+    if (accountId) {
+      const result = await createTicket(accountId, {
+        subject: subject || topic || 'Support request',
+        category: category || topic || 'general',
+        message,
+        ...(req.body?.fileIds ? { fileIds: req.body.fileIds } : {}),
+      });
+      return res.status(201).json(result);
+    }
+
+    const { getPool } = await import('../../persistence/connection.mjs');
+    const pool = getPool();
+    const { rows } = await pool.query(
+      `INSERT INTO support_tickets (account_id, guest_email, subject, category, message, receipt_number, status)
+       VALUES (NULL, $1, $2, $3, $4, $5, 'OPEN')
+       RETURNING ticket_id, status`,
+      [
+        String(email).trim().toLowerCase(),
+        String(subject || topic || 'Contact form'),
+        String(category || topic || 'general'),
+        String(message),
+        receiptNumber ? String(receiptNumber) : null,
+      ]
+    );
+    return res.status(201).json({
+      ticketId: rows[0].ticket_id,
+      status: rows[0].status,
+    });
+  } catch (err) {
+    return next(err);
+  }
+});
+
 router.use(operatorAuth);
 
 // GET /api/v1/support/snapshot
