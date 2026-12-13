@@ -141,7 +141,7 @@ router.post('/verify-email/request', ipRateLimiter, authAccountRateLimiter, asyn
       });
     }
 
-    return res.status(200).json({ sent: true });
+    return res.status(200).json({ sent: true, cooldownSeconds: 60 });
   } catch (err) {
     return next(err);
   }
@@ -164,15 +164,64 @@ router.post('/verify-email/confirm', ipRateLimiter, authAccountRateLimiter, asyn
 
     const { getPool } = await import('../../persistence/connection.mjs');
     const pool = getPool();
-    await pool.query(
+    const accUpdate = await pool.query(
       `UPDATE accounts
        SET email_verified_at = COALESCE(email_verified_at, now()),
            updated_at = now()
-       WHERE account_id = $1`,
+       WHERE account_id = $1
+       RETURNING account_id, email, email_verified_at`,
+      [accountId]
+    );
+    const settingsRes = await pool.query(
+      'SELECT name FROM operator_settings WHERE account_id = $1',
       [accountId]
     );
 
-    return res.status(200).json({ verified: true, accountId });
+    const sessionLifetimeMs = Number(process.env.SESSION_LIFETIME_MS || 24 * 60 * 60 * 1000);
+    const renewAfter = new Date(Date.now() + Math.floor(sessionLifetimeMs / 2));
+    const expiresAt = new Date(Date.now() + sessionLifetimeMs);
+    const sessRes = await pool.query(
+      `INSERT INTO sessions (account_id, machine_id, session_type, status, session_generation, renew_after, expires_at)
+       VALUES ($1, NULL, 'WEB', 'AUTHENTICATED', 1, $2, $3)
+       RETURNING session_id`,
+      [accountId, renewAfter, expiresAt]
+    );
+
+    const accountRow = accUpdate.rows[0];
+    return res.status(200).json({
+      verified: true,
+      accountId,
+      sessionId: sessRes.rows[0].session_id,
+      user: {
+        id: accountId,
+        name: settingsRes.rows[0]?.name || accountRow?.email?.split('@')[0] || 'User',
+        email: accountRow?.email || String(email).trim().toLowerCase(),
+        emailVerified: true
+      }
+    });
+  } catch (err) {
+    return next(err);
+  }
+});
+
+router.post('/logout', async (req, res, next) => {
+  try {
+    const { operatorAuth } = await import('../middleware/operator-auth.mjs');
+    await new Promise((resolve, reject) => {
+      operatorAuth(req, res, (err) => (err ? reject(err) : resolve()));
+    });
+    if (res.headersSent) return;
+
+    const { getPool } = await import('../../persistence/connection.mjs');
+    const pool = getPool();
+    const sessionId = req.auth?.sessionId || req.authContext?.sessionId;
+    if (sessionId) {
+      await pool.query(
+        `UPDATE sessions SET status = 'LOGGED_OUT', updated_at = now() WHERE session_id = $1`,
+        [sessionId]
+      );
+    }
+    return res.status(200).json({ loggedOut: true });
   } catch (err) {
     return next(err);
   }

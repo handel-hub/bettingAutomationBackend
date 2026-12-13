@@ -101,6 +101,31 @@ async function handleCheckout(req, res, next) {
       return res.status(400).json({ code: 'INVALID_RETURN_URL', error: 'Invalid returnUrl format' });
     }
 
+    // Check persisted idempotency key first (INT-007)
+    const existingSess = await pool.query(
+      `SELECT session_id, status, action, reference
+       FROM checkout_sessions
+       WHERE account_id = $1 AND idempotency_key = $2
+       LIMIT 1`,
+      [accountId, idempotencyKey.toString()]
+    );
+    if (existingSess.rows.length > 0) {
+      const s = existingSess.rows[0];
+      return res.json({
+        sessionId: s.session_id,
+        checkoutUrl: s.action?.url || null,
+        authorizationUrl: s.action?.url || null,
+        reference: s.reference,
+        accessCode: s.reference,
+        amount,
+        currency: 'NGN',
+        currencySymbol: '₦',
+        planName: resolvedPlanName,
+        billingInterval: interval,
+        status: s.status.toLowerCase(),
+      });
+    }
+
     const checkoutUrl = await initiateCheckout(
       accountId,
       resolvedPlanId,
@@ -113,6 +138,26 @@ async function handleCheckout(req, res, next) {
     const payMatch = checkoutUrl.match(/\/pay\/([^?&#]+)/);
     const reference = txRefMatch ? decodeURIComponent(txRefMatch[1]) : (payMatch ? payMatch[1] : `flw_${accountId}_${Date.now()}`);
 
+    const actionPayload = { kind: 'redirect', url: checkoutUrl };
+    const insertedSess = await pool.query(
+      `INSERT INTO checkout_sessions (
+         account_id, plan_id, billing_interval, idempotency_key,
+         provider, reference, status, action
+       )
+       VALUES ($1, $2, $3, $4, $5, $6, 'REQUIRES_ACTION', $7)
+       ON CONFLICT (account_id, idempotency_key) DO UPDATE SET updated_at = now()
+       RETURNING session_id`,
+      [
+        accountId,
+        resolvedPlanId,
+        interval,
+        idempotencyKey.toString(),
+        process.env.PAYMENT_PROVIDER || 'paystack',
+        reference,
+        JSON.stringify(actionPayload),
+      ]
+    );
+
     recordCheckoutBinding(reference, {
       accountId,
       planId: resolvedPlanId,
@@ -121,6 +166,7 @@ async function handleCheckout(req, res, next) {
     });
 
     res.json({
+      sessionId: insertedSess.rows[0]?.session_id,
       checkoutUrl,
       authorizationUrl: checkoutUrl, // backward compatibility
       reference,
@@ -428,6 +474,187 @@ router.post('/session', operatorAuth, async (req, res, next) => {
     res.json({ portalUrl: 'https://flutterwave.com' });
   } catch (err) {
     next(err);
+  }
+});
+
+// Read-only checkout session polling endpoint (INT-007)
+router.get('/checkout/sessions/:id', operatorAuth, async (req, res, next) => {
+  try {
+    const pool = getPool();
+    const idOrRef = req.params.id;
+    const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(idOrRef);
+    const { rows } = await pool.query(
+      `SELECT session_id, status, action, receipt_id, failure_code, failure_message, charged
+       FROM checkout_sessions
+       WHERE account_id = $1 AND (${isUuid ? 'session_id = $2::uuid OR ' : ''}reference = $2)
+       LIMIT 1`,
+      [req.accountId, idOrRef]
+    );
+    if (rows.length === 0) {
+      return res.status(404).json({ error: { code: 'NOT_FOUND', message: 'Checkout session not found' } });
+    }
+    const s = rows[0];
+    return res.json({
+      id: s.session_id,
+      status: s.status.toLowerCase(),
+      ...(s.action ? { action: s.action } : {}),
+      ...(s.receipt_id ? { receipt_id: s.receipt_id } : {}),
+      ...(s.status === 'FAILED'
+        ? {
+            failure: {
+              code: s.failure_code || 'PAYMENT_DECLINED',
+              message: s.failure_message || 'Payment could not be completed.',
+              charged: Boolean(s.charged),
+            },
+          }
+        : {}),
+    });
+  } catch (err) {
+    return next(err);
+  }
+});
+
+// Available payment methods for NGN checkout (INT-008)
+router.get('/payment-methods', (_req, res) => {
+  return res.json([
+    { id: 'pm-card', kind: 'card', label: 'Debit or credit card (NGN)' },
+    { id: 'pm-transfer', kind: 'bank_transfer', label: 'Bank transfer' },
+    { id: 'pm-wallet', kind: 'wallet', label: 'Mobile wallet' },
+  ]);
+});
+
+// Plan change proration preview (INT-009)
+router.get('/subscription/change-preview', operatorAuth, async (req, res, next) => {
+  try {
+    const rawPlanId = String(req.query.planId || '').trim();
+    if (!rawPlanId) {
+      return res.status(400).json({ error: { code: 'VALIDATION', message: 'planId is required' } });
+    }
+    const [basePlanId, intervalHint] = rawPlanId.split(':');
+    const pool = getPool();
+    const subRes = await pool.query(
+      `SELECT plan_id, billing_interval, current_period_end
+       FROM subscriptions WHERE account_id = $1 ORDER BY updated_at DESC LIMIT 1`,
+      [req.accountId]
+    );
+    const planRes = await pool.query(
+      `SELECT plan_id, monthly_price, annual_price FROM subscription_plans WHERE LOWER(plan_id) = LOWER($1) AND is_active = true`,
+      [basePlanId]
+    );
+    if (planRes.rows.length === 0) {
+      return res.status(404).json({ error: { code: 'NOT_FOUND', message: 'Target plan not found' } });
+    }
+    const target = planRes.rows[0];
+    const targetPrice = intervalHint === 'annual' ? Number(target.annual_price) : Number(target.monthly_price);
+    const current = subRes.rows[0];
+    return res.json({
+      fromPlanId: current?.plan_id || 'none',
+      toPlanId: rawPlanId,
+      prorationAmount: targetPrice,
+      nextCharge: targetPrice,
+      effectiveAt: new Date().toISOString(),
+    });
+  } catch (err) {
+    return next(err);
+  }
+});
+
+// Plan change commit (INT-009)
+router.post('/subscription/change', operatorAuth, async (req, res, next) => {
+  try {
+    const idempotencyKey = req.headers['idempotency-key'];
+    if (!idempotencyKey) {
+      return res.status(400).json({ error: { code: 'VALIDATION', message: 'Idempotency-Key header is required' } });
+    }
+    const rawPlanId = String(req.body?.plan_id || req.body?.planId || '').trim();
+    if (!rawPlanId) {
+      return res.status(400).json({ error: { code: 'VALIDATION', message: 'plan_id is required' } });
+    }
+    const [basePlanId, intervalHint] = rawPlanId.split(':');
+    const pool = getPool();
+    const updated = await pool.query(
+      `UPDATE subscriptions
+       SET plan_id = $2,
+           billing_interval = COALESCE($3, billing_interval),
+           updated_at = now()
+       WHERE account_id = $1 AND status = 'ACTIVE'
+       RETURNING subscription_id, plan_id, status, current_period_end`,
+      [req.accountId, basePlanId, intervalHint === 'annual' ? 'annual' : intervalHint === 'month' ? 'monthly' : null]
+    );
+    if (updated.rows.length === 0) {
+      return res.status(404).json({ error: { code: 'NOT_FOUND', message: 'No active subscription found' } });
+    }
+    const row = updated.rows[0];
+    return res.json({
+      id: row.subscription_id,
+      planId: row.plan_id,
+      status: row.status.toLowerCase(),
+      currentPeriodEnd: row.current_period_end,
+      cancelAtPeriodEnd: false,
+    });
+  } catch (err) {
+    return next(err);
+  }
+});
+
+// Cursor-paginated invoices (INT-009)
+router.get('/invoices', operatorAuth, async (req, res, next) => {
+  try {
+    const limit = 20;
+    const cursor = req.query.cursor ? String(req.query.cursor) : null;
+    const pool = getPool();
+    const { rows } = await pool.query(
+      `SELECT id, reference, amount, currency, status, paid_at, receipt_url, created_at
+       FROM invoices
+       WHERE account_id = $1
+         AND ($2::timestamptz IS NULL OR created_at < $2::timestamptz)
+       ORDER BY created_at DESC
+       LIMIT $3`,
+      [req.accountId, cursor, limit + 1]
+    );
+    const hasMore = rows.length > limit;
+    const pageRows = hasMore ? rows.slice(0, limit) : rows;
+    const items = pageRows.map((inv) => ({
+      id: inv.id,
+      number: inv.reference,
+      issuedAt: (inv.paid_at || inv.created_at).toISOString(),
+      amount: Number(inv.amount),
+      currency: inv.currency || 'NGN',
+      status: inv.status.toLowerCase(),
+      ...(inv.receipt_url ? { pdfUrl: inv.receipt_url } : {}),
+      refundable: inv.status === 'Paid',
+    }));
+    const nextCursor = hasMore ? pageRows[pageRows.length - 1].created_at.toISOString() : undefined;
+    return res.json({ items, ...(nextCursor ? { nextCursor } : {}) });
+  } catch (err) {
+    return next(err);
+  }
+});
+
+// Refund request submission (INT-009)
+router.post('/invoices/:id/refund-requests', operatorAuth, async (req, res, next) => {
+  try {
+    const invoiceId = req.params.id;
+    const reason = String(req.body?.reason || '').trim();
+    if (!reason) {
+      return res.status(400).json({ error: { code: 'VALIDATION', message: 'reason is required' } });
+    }
+    const pool = getPool();
+    const invRes = await pool.query(
+      `SELECT id, status FROM invoices WHERE id = $1 AND account_id = $2 LIMIT 1`,
+      [invoiceId, req.accountId]
+    );
+    if (invRes.rows.length === 0) {
+      return res.status(404).json({ error: { code: 'NOT_FOUND', message: 'Invoice not found' } });
+    }
+    await pool.query(
+      `INSERT INTO refund_requests (invoice_id, account_id, reason, status)
+       VALUES ($1, $2, $3, 'requested')`,
+      [invoiceId, req.accountId, reason]
+    );
+    return res.status(201).json({ invoice_id: invoiceId, status: 'requested' });
+  } catch (err) {
+    return next(err);
   }
 });
 

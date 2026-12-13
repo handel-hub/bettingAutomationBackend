@@ -222,10 +222,20 @@ export async function authenticate(email, password, machineId, protocolVersion, 
         sessionId = randomUUID();
       }
     } else {
-      isPartial = true; 
-      // No machine ID provided -> PARTIAL stateless session
-      const { randomUUID } = await import('crypto');
-      sessionId = randomUUID();
+      // No machine ID provided -> persist a WEB session in PostgreSQL (INT-001)
+      isPartial = false;
+      const sessionLifetimeMs = Number(process.env.SESSION_LIFETIME_MS || 24 * 60 * 60 * 1000);
+      const renewAfter = new Date(Date.now() + Math.floor(sessionLifetimeMs / 2));
+      const expiresAt = new Date(Date.now() + sessionLifetimeMs);
+      const webSessRes = await client.query(`
+        INSERT INTO sessions (
+          account_id, machine_id, session_type, status,
+          session_generation, renew_after, expires_at
+        )
+        VALUES ($1, NULL, 'WEB', 'AUTHENTICATED', 1, $2, $3)
+        RETURNING session_id
+      `, [account.account_id, renewAfter, expiresAt]);
+      sessionId = webSessRes.rows[0].session_id;
     }
     
     // 7. Audit log for login success

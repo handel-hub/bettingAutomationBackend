@@ -32,6 +32,26 @@ const streams = [
 export const rootLogger = pino(
   {
     level: logLevel,
+    ...(isProduction
+      ? {
+          redact: {
+            paths: [
+              'password',
+              'currentPassword',
+              'newPassword',
+              'token',
+              'code',
+              'presignedUrl',
+              'url',
+              'credentials_hash',
+              'req.headers.authorization',
+              '*.password',
+              '*.token',
+            ],
+            censor: '[REDACTED]',
+          },
+        }
+      : {}),
     formatters: {
       level: (label) => ({ level: label }),
     },
