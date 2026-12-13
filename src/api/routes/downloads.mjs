@@ -17,7 +17,7 @@ router.post('/', operatorAuth, ipRateLimiter, async (req, res, next) => {
     }
 
     const grant = await issueConsumerDownloadGrant({
-      accountId: req.auth.accountId,
+      accountId: req.accountId,
       appSlug: String(appSlug),
       platform: String(platform),
       ...(version ? { version: String(version) } : {}),

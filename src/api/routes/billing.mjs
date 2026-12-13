@@ -486,7 +486,7 @@ router.get('/checkout/sessions/:id', operatorAuth, async (req, res, next) => {
     const { rows } = await pool.query(
       `SELECT session_id, status, action, receipt_id, failure_code, failure_message, charged
        FROM checkout_sessions
-       WHERE account_id = $1 AND (${isUuid ? 'session_id = $2::uuid OR ' : ''}reference = $2)
+       WHERE account_id = $1 AND (${isUuid ? 'session_id = $2::uuid OR ' : ''}reference = $2::text)
        LIMIT 1`,
       [req.accountId, idOrRef]
     );

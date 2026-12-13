@@ -1,13 +1,13 @@
 import express from 'express';
 import { operatorAuth } from '../middleware/operator-auth.mjs';
 import { getPool } from '../../persistence/connection.mjs';
-import { applySettingsIntent } from '../../domain/settings/service.mjs';
+import { processSettingsIntent as applySettingsIntent } from '../../domain/settings/service.mjs';
 
 const router = express.Router();
 
 router.get('/', operatorAuth, async (req, res, next) => {
   try {
-    const accountId = req.auth.accountId;
+    const accountId = req.accountId;
     const pool = getPool();
     const { rows } = await pool.query(
       `SELECT a.account_id, a.email, a.email_verified_at, COALESCE(s.name, split_part(a.email, '@', 1)) AS name
@@ -33,7 +33,7 @@ router.get('/', operatorAuth, async (req, res, next) => {
 
 router.patch('/', operatorAuth, async (req, res, next) => {
   try {
-    const accountId = req.auth.accountId;
+    const accountId = req.accountId;
     const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
     if (!name) {
       return res.status(400).json({
@@ -44,7 +44,7 @@ router.patch('/', operatorAuth, async (req, res, next) => {
       accountId,
       intentType: 'UPDATE_PROFILE',
       payload: { name },
-      currentSessionId: req.auth.sessionId,
+      currentSessionId: req.sessionId,
       requestId: req.requestId,
     });
     const pool = getPool();
@@ -69,11 +69,11 @@ router.post('/password', operatorAuth, async (req, res, next) => {
     const currentPassword = req.body?.currentPassword ?? req.body?.current_password;
     const newPassword = req.body?.newPassword ?? req.body?.new_password;
     const result = await applySettingsIntent({
-      accountId: req.auth.accountId,
+      accountId: req.accountId,
       intentType: 'UPDATE_PASSWORD',
       payload: { currentPassword, newPassword },
       stepUpSecret: currentPassword,
-      currentSessionId: req.auth.sessionId,
+      currentSessionId: req.sessionId,
       requestId: req.requestId,
     });
     if (result.status === 'CHALLENGE_FAILED') {
@@ -96,11 +96,11 @@ router.delete('/', operatorAuth, async (req, res, next) => {
   try {
     const password = req.body?.password ?? req.body?.currentPassword;
     const result = await applySettingsIntent({
-      accountId: req.auth.accountId,
+      accountId: req.accountId,
       intentType: 'DELETE_ACCOUNT',
       payload: { currentPassword: password },
       stepUpSecret: password,
-      currentSessionId: req.auth.sessionId,
+      currentSessionId: req.sessionId,
       requestId: req.requestId,
     });
     if (result.status === 'CHALLENGE_FAILED') {
