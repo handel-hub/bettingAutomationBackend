@@ -64,6 +64,50 @@ router.patch('/', operatorAuth, async (req, res, next) => {
   }
 });
 
+router.post('/email/confirm', operatorAuth, async (req, res, next) => {
+  try {
+    const code = String(req.body?.code || '').trim();
+    if (!code) {
+      return res.status(400).json({
+        error: { code: 'VALIDATION', message: 'Verification code is required', fields: { code: 'Enter the 6-digit code.' } },
+      });
+    }
+    const pool = getPool();
+    const settingsRes = await pool.query(
+      'SELECT pending_email, name FROM operator_settings WHERE account_id = $1',
+      [req.accountId]
+    );
+    const pendingEmail = settingsRes.rows[0]?.pending_email;
+    if (!pendingEmail) {
+      return res.status(400).json({
+        error: { code: 'VALIDATION', message: 'No pending email change found' },
+      });
+    }
+    const { verifyAndConsumeOtp, OTP_PURPOSES } = await import('../../domain/otp/service.mjs');
+    await verifyAndConsumeOtp({
+      email: pendingEmail,
+      purpose: OTP_PURPOSES.VERIFY_EMAIL,
+      code,
+    });
+    await pool.query(
+      `UPDATE accounts SET email = $1, email_verified_at = now(), updated_at = now() WHERE account_id = $2`,
+      [pendingEmail, req.accountId]
+    );
+    await pool.query(
+      `UPDATE operator_settings SET pending_email = NULL, updated_at = now() WHERE account_id = $1`,
+      [req.accountId]
+    );
+    return res.status(200).json({
+      id: req.accountId,
+      name: settingsRes.rows[0]?.name || pendingEmail.split('@')[0],
+      email: pendingEmail,
+      emailVerified: true,
+    });
+  } catch (err) {
+    return next(err);
+  }
+});
+
 router.post('/password', operatorAuth, async (req, res, next) => {
   try {
     const currentPassword = req.body?.currentPassword ?? req.body?.current_password;
