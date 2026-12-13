@@ -1,6 +1,6 @@
 import { getPool } from '../../persistence/connection.mjs';
 import { getPresignedDownloadUrl } from '../../adapters/storage/r2.mjs';
-import { sendEmail } from '../email/service.mjs';
+import { dispatchEmail as sendEmail } from '../email/service.mjs';
 
 const DOWNLOAD_URL_TTL_SECONDS = 900;
 
