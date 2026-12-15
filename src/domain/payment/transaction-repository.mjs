@@ -73,7 +73,11 @@ export async function updateCheckoutSessionState(runner, sessionId, updates) {
   values.push(sessionId);
 
   const res = await runner.query(
-    `UPDATE checkout_sessions SET ${fields.join(', ')} WHERE session_id = $${idx} RETURNING *`,
+    `UPDATE checkout_sessions
+     SET ${fields.join(', ')}
+     WHERE session_id = $${idx}
+       AND (status != 'SUCCEEDED' OR $${idx} IS NULL)
+     RETURNING *`,
     values
   );
   return res.rows[0] || null;

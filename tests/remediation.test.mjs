@@ -566,25 +566,29 @@ test('Audit Remediation Verification Suite (12 Core Scenarios)', async (t) => {
     const payRes1 = await pool.query('SELECT event_id FROM payment_events WHERE provider_event_id = $1', [providerEventId]);
     assert.strictEqual(payRes1.rows.length, 1);
 
-    const outboxRes1 = await pool.query('SELECT event_id FROM outbox_events WHERE idempotency_key = $1', [idempotencyKey]);
+    const outboxKey = `webhook:paystack:${providerEventId}`;
+    const outboxRes1 = await pool.query('SELECT event_id FROM outbox_events WHERE idempotency_key = $1', [outboxKey]);
     assert.strictEqual(outboxRes1.rows.length, 1);
 
-    // Duplicate replay delivery with same providerEventId -> returns { skipped: true, duplicate: true }
+    // Duplicate replay delivery with same (provider, providerEventId) -> returns { skipped: true, duplicate: true }
     const dupRes1 = await handleWebhook('paystack', providerEventId, 'charge.success', accId, `new_key_${Date.now()}`, webhookPayload);
     assert.strictEqual(dupRes1.skipped, true);
     assert.strictEqual(dupRes1.duplicate, true);
 
-    // Duplicate replay delivery with same idempotencyKey -> returns { skipped: true, duplicate: true }
-    const dupRes2 = await handleWebhook('paystack', `new_evt_${Date.now()}`, 'charge.success', accId, idempotencyKey, webhookPayload);
-    assert.strictEqual(dupRes2.skipped, true);
-    assert.strictEqual(dupRes2.duplicate, true);
+    // Distinct providerEventId sharing the same tx_ref/idempotencyKey (e.g., retry after failed attempt) -> MUST be accepted
+    const retryEventId = `new_evt_${Date.now()}`;
+    const retryRes = await handleWebhook('paystack', retryEventId, 'charge.success', accId, idempotencyKey, webhookPayload);
+    assert.strictEqual(retryRes.success, true);
 
-    // Verify still exactly one payment_event and outbox_event
+    // Verify original event still has 1 payment_event and 1 outbox_event, and retry event is also recorded
     const payRes2 = await pool.query('SELECT event_id FROM payment_events WHERE provider_event_id = $1', [providerEventId]);
     assert.strictEqual(payRes2.rows.length, 1);
 
-    const outboxRes2 = await pool.query('SELECT event_id FROM outbox_events WHERE idempotency_key = $1', [idempotencyKey]);
+    const outboxRes2 = await pool.query('SELECT event_id FROM outbox_events WHERE idempotency_key = $1', [outboxKey]);
     assert.strictEqual(outboxRes2.rows.length, 1);
+
+    const retryOutbox = await pool.query('SELECT event_id FROM outbox_events WHERE idempotency_key = $1', [`webhook:paystack:${retryEventId}`]);
+    assert.strictEqual(retryOutbox.rows.length, 1);
   });
 
   await t.test('16. CAN-10: Anonymous machine binding enforces license seat limits upon login', async () => {

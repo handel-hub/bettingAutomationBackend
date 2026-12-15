@@ -35,27 +35,79 @@ export async function claimNextEvent() {
 }
 
 /**
+ * Sanitize an error message before persisting to outbox_events.last_error or payment_events.error_message.
+ * Strips bearer tokens, secret keys, and excessive whitespace.
+ * @param {unknown} err
+ * @returns {string | null}
+ */
+export function sanitizeOutboxError(err) {
+  if (!err) return null;
+  const raw = typeof err === 'string' ? err : (/** @type {any} */ (err).message || String(err));
+  return raw
+    .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [REDACTED]')
+    .replace(/\b(sk_(live|test)_[A-Za-z0-9]+|FLWSECK_[A-Za-z0-9-]+)\b/g, '[REDACTED_KEY]')
+    .replace(/[\r\n\t]+/g, ' ')
+    .trim()
+    .slice(0, 500);
+}
+
+/**
+ * Bounded exponential backoff with +/-20% jitter.
+ * Schedule (base): 1m, 2m, 4m, 8m, 16m... capped at 60m.
+ * @param {number} attempts
+ * @returns {number} delay in milliseconds
+ */
+export function computeBackoffMs(attempts) {
+  const safeAttempts = Math.max(0, Number(attempts) || 0);
+  const baseMs = Math.min(3600000, 60000 * Math.pow(2, safeAttempts));
+  const jitterFactor = 0.8 + Math.random() * 0.4;
+  return Math.round(baseMs * jitterFactor);
+}
+
+/**
  * @param {string} eventId 
  * @param {boolean} success 
- * @param {string} [lastError]
+ * @param {string | null} [lastError]
  */
 export async function completeEvent(eventId, success, lastError = null) {
   const pool = getPool();
   if (success) {
     await pool.query(`
       UPDATE outbox_events 
-      SET status = 'DELIVERED', delivered_at = now() 
+      SET status = 'DELIVERED',
+          delivered_at = now(),
+          claimed_at = NULL,
+          lease_expires_at = NULL,
+          worker_id = NULL
       WHERE event_id = $1
     `, [eventId]);
   } else {
-    // Increment attempts, if max reached set to FAILED
-    await pool.query(`
+    const safeError = sanitizeOutboxError(lastError);
+    const curRes = await pool.query('SELECT attempts, max_attempts, payment_event_id FROM outbox_events WHERE event_id = $1', [eventId]);
+    const currentAttempts = Number(curRes.rows[0]?.attempts || 0);
+    const backoffMs = computeBackoffMs(currentAttempts);
+
+    const updRes = await pool.query(`
       UPDATE outbox_events 
       SET attempts = attempts + 1,
-          status = CASE WHEN attempts + 1 >= max_attempts THEN 'FAILED' ELSE 'PENDING' END,
-          next_attempt_at = now() + (interval '1 minute' * power(2, attempts))
+          last_error = COALESCE($2, last_error),
+          status = CASE WHEN attempts + 1 >= max_attempts THEN 'DEAD_LETTERED' ELSE 'PENDING' END,
+          dead_lettered_at = CASE WHEN attempts + 1 >= max_attempts THEN now() ELSE dead_lettered_at END,
+          next_attempt_at = now() + ($3 || ' milliseconds')::interval,
+          claimed_at = NULL,
+          lease_expires_at = NULL,
+          worker_id = NULL
       WHERE event_id = $1
-    `, [eventId]);
+      RETURNING status, payment_event_id
+    `, [eventId, safeError, String(backoffMs)]);
+
+    const row = updRes.rows[0];
+    if (row?.status === 'DEAD_LETTERED' && row?.payment_event_id) {
+      await pool.query(
+        `UPDATE payment_events SET status = 'DEAD_LETTERED', error_message = $2 WHERE event_id = $1`,
+        [row.payment_event_id, safeError]
+      );
+    }
   }
 }
 
@@ -78,6 +130,112 @@ export async function processOutboxEvent(event) {
   };
 
   return runWithContext(context, async () => {
+    const paymentEventId = event.payment_event_id || payload?._paymentEventId || null;
+    const isPaymentEvent = event.event_type.startsWith('PAYMENT_') || event.event_type.startsWith('charge.');
+
+    // Run authoritative provider verification OUTSIDE any outer DB transaction so HTTP calls
+    // never hold a PostgreSQL connection idle.
+    if (isPaymentEvent) {
+      const isExplicitPaystack = payload._provider === 'paystack' || payload.provider === 'paystack';
+      const isExplicitFlw = payload._provider === 'flutterwave' || payload.provider === 'flutterwave';
+      const isFlw = isExplicitFlw || (!isExplicitPaystack && Boolean(payload.data?.flw_ref || (!payload.data?.channel && !payload.data?.authorization && payload.data?.charged_amount)));
+
+      let provider = null;
+      try {
+        const { getProvider } = await import('../domain/payment/provider.mjs');
+        provider = getProvider();
+      } catch {
+        provider = null;
+      }
+
+      const isMockMode = typeof provider?._isTestMockAllowed === 'function' && provider._isTestMockAllowed();
+      const isStubProvider = process.env.PAYMENT_PROVIDER === 'stub' && !isExplicitFlw && !isExplicitPaystack;
+
+      if (provider && typeof provider.verifyTransaction === 'function' && !isMockMode && !isStubProvider) {
+        const ref = String(payload.data?.tx_ref || payload.data?.reference || '').trim();
+        const txId = payload.data?.id !== undefined && payload.data?.id !== null ? String(payload.data.id).trim() : undefined;
+
+        if (!ref && !txId) {
+          if (paymentEventId) {
+            await getPool().query(
+              `UPDATE payment_events SET status = 'IGNORED', error_message = 'Missing transaction reference and ID', processed_at = now() WHERE event_id = $1`,
+              [paymentEventId]
+            );
+          }
+          return true;
+        }
+
+        const { verifyAndRecordPayment } = await import('../domain/payment/verification-service.mjs');
+        try {
+          const outcome = await verifyAndRecordPayment({
+            reference: ref || String(txId),
+            providerTxId: txId,
+            providerName: isFlw ? 'flutterwave' : 'paystack',
+            requestedPlanId: payload.data?.meta?.plan_id || payload.data?.metadata?.plan_id || payload.plan_id,
+            requestedBillingInterval: payload.data?.meta?.billing_interval || payload.data?.metadata?.billing_interval,
+            source: 'webhook_worker',
+            providerInstance: provider
+          });
+
+          if (paymentEventId) {
+            await getPool().query(
+              `UPDATE payment_events
+               SET status = 'PROCESSED',
+                   processed_at = now(),
+                   payment_id = COALESCE(payment_id, $2),
+                   checkout_session_id = COALESCE(checkout_session_id, $3),
+                   account_id = COALESCE(account_id, $4)
+               WHERE event_id = $1`,
+              [
+                paymentEventId,
+                outcome.payment?.payment_id || null,
+                outcome.payment?.checkout_session_id || null,
+                outcome.payment?.account_id || null
+              ]
+            );
+          }
+          return true;
+        } catch (verifyErr) {
+          const errMsg = sanitizeOutboxError(verifyErr) || 'Verification failed';
+          const isNotFound = errMsg.includes('HTTP_404') || errMsg.toLowerCase().includes('not found');
+          if (isNotFound) {
+            // Provider definitively reports transaction does not exist: mark IGNORED without burning transient retries
+            if (paymentEventId) {
+              await getPool().query(
+                `UPDATE payment_events SET status = 'IGNORED', error_message = $2, processed_at = now() WHERE event_id = $1`,
+                [paymentEventId, errMsg]
+              );
+            }
+            outboxLogger.warn({
+              event: 'payment_webhook_tx_not_found_ignored',
+              eventId: event.event_id,
+              paymentEventId,
+              error: errMsg
+            }, `Provider reported transaction not found; marked IGNORED: ${errMsg}`);
+            return true;
+          }
+
+          if (verifyErr?.code === 'PROVIDER_VERIFICATION_FAILED' || verifyErr?.retryable) {
+            throw verifyErr;
+          }
+
+          if (paymentEventId) {
+            await getPool().query(
+              `UPDATE payment_events SET status = 'FAILED_PERMANENT', error_message = $2, processed_at = now() WHERE event_id = $1`,
+              [paymentEventId, errMsg]
+            );
+          }
+          outboxLogger.warn({
+            event: 'payment_webhook_verification_rejected',
+            eventId: event.event_id,
+            code: verifyErr?.code,
+            error: errMsg
+          }, `Webhook verification rejected (${verifyErr?.code || 'ERROR'}): ${errMsg}`);
+          return true;
+        }
+      }
+    }
+
     return withTransaction('READ COMMITTED', async (client) => {
       if (event.event_type === 'REVOCATION_NOTICE' || event.event_type === 'LICENSE_REVOKED') {
         const { broadcast } = await import('../websocket/server.mjs');
@@ -125,54 +283,10 @@ export async function processOutboxEvent(event) {
           // Non-critical if websocket is not active
         }
         return true;
-      } else if (event.event_type.startsWith('PAYMENT_') || event.event_type.startsWith('charge.')) {
+      } else if (isPaymentEvent) {
         const isExplicitPaystack = payload._provider === 'paystack' || payload.provider === 'paystack';
         const isExplicitFlw = payload._provider === 'flutterwave' || payload.provider === 'flutterwave';
         const isFlw = isExplicitFlw || (!isExplicitPaystack && Boolean(payload.data?.flw_ref || (!payload.data?.channel && !payload.data?.authorization && payload.data?.charged_amount)));
-
-        // When a real provider adapter is active (non-stub/non-mock), verify independently via provider API
-        // and record durably in payment_transactions before granting entitlement.
-        let provider = null;
-        try {
-          const { getProvider } = await import('../domain/payment/provider.mjs');
-          provider = getProvider();
-        } catch {
-          provider = null;
-        }
-
-        const isMockMode = typeof provider?._isTestMockAllowed === 'function' && provider._isTestMockAllowed();
-        const isStubProvider = process.env.PAYMENT_PROVIDER === 'stub' && !isExplicitFlw && !isExplicitPaystack;
-
-        if (provider && typeof provider.verifyTransaction === 'function' && !isMockMode && !isStubProvider) {
-          const ref = String(payload.data?.tx_ref || payload.data?.reference || '').trim();
-          const txId = payload.data?.id !== undefined && payload.data?.id !== null ? String(payload.data.id).trim() : undefined;
-          if (ref || txId) {
-            const { verifyAndRecordPayment } = await import('../domain/payment/verification-service.mjs');
-            try {
-              await verifyAndRecordPayment({
-                reference: ref || String(txId),
-                providerTxId: txId,
-                providerName: isFlw ? 'flutterwave' : 'paystack',
-                requestedPlanId: payload.data?.meta?.plan_id || payload.data?.metadata?.plan_id || payload.plan_id,
-                requestedBillingInterval: payload.data?.meta?.billing_interval || payload.data?.metadata?.billing_interval,
-                source: 'webhook_worker',
-                providerInstance: provider
-              });
-              return true;
-            } catch (verifyErr) {
-              if (verifyErr?.code === 'PROVIDER_VERIFICATION_FAILED') {
-                throw verifyErr;
-              }
-              outboxLogger.warn({
-                event: 'payment_webhook_verification_rejected',
-                eventId: event.event_id,
-                code: verifyErr?.code,
-                error: verifyErr?.message
-              }, `Webhook verification rejected (${verifyErr?.code || 'ERROR'}): ${verifyErr?.message}`);
-              return true;
-            }
-          }
-        }
 
         const isFlwSuccess = (event.event_type === 'charge.completed' || event.event_type === 'PAYMENT_SUCCESS') && (payload.data?.status === 'successful' || !payload.data?.status);
         const isPaystackSuccess = event.event_type === 'charge.success' || event.event_type === 'PAYMENT_SUCCESS';
@@ -331,6 +445,14 @@ export async function processOutboxEvent(event) {
               // Non-critical if websocket is not active
             }
           }
+        }
+      } else {
+        // Unrelated / non-payment provider webhook event: mark payment_event IGNORED and complete cleanly
+        if (paymentEventId) {
+          await client.query(
+            `UPDATE payment_events SET status = 'IGNORED', processed_at = now() WHERE event_id = $1`,
+            [paymentEventId]
+          );
         }
       }
       return true;

@@ -2,7 +2,7 @@
 import { Router } from 'express';
 import { operatorAuth } from '../middleware/operator-auth.mjs';
 import { initiateCheckout } from '../../domain/payment/service.mjs';
-import { handleWebhook } from '../../domain/payment/webhook-handler.mjs';
+import { handleWebhook, deriveWebhookEventIdentity } from '../../domain/payment/webhook-handler.mjs';
 import { getProvider } from '../../domain/payment/provider.mjs';
 import { getPool } from '../../persistence/connection.mjs';
 
@@ -98,22 +98,7 @@ router.post('/webhook', async (req, res, next) => {
       return res.status(400).json({ error: 'Invalid signature' });
     }
     
-    // Extract info from payload supporting both Flutterwave and Paystack schemas
-    const providerEventId = String(req.body.data?.id || req.body.id || `evt-${Date.now()}`);
-    let eventType = req.body.event || 'UNKNOWN_EVENT';
-
-    // Normalize Flutterwave charge.completed based on data.status
-    if (eventType === 'charge.completed') {
-      const chargeStatus = req.body.data?.status;
-      if (chargeStatus === 'successful') {
-        eventType = 'charge.completed';
-      } else {
-        eventType = 'charge.failed';
-      }
-    }
-
-    let accountId = req.body.data?.meta?.account_id || req.body.data?.metadata?.account_id || req.body.account_id;
-    const txRef = req.body.data?.tx_ref || req.body.data?.reference;
+    // Identify provider
     const hasFlwHeader = Boolean(
       req.headers['verif-hash'] ||
       req.headers['verif_hash'] ||
@@ -124,48 +109,61 @@ router.post('/webhook', async (req, res, next) => {
     const isFlw = hasFlwHeader || (Boolean(req.body.data?.flw_ref) && !hasPaystackHeader);
     const providerName = isFlw ? 'flutterwave' : 'paystack';
 
-    // If accountId is not directly in webhook payload, verify transaction with Flutterwave API to fetch full metadata
-    if (!accountId && isFlw && req.body.data?.id && typeof provider.verifyTransaction === 'function') {
-      try {
-        const verified = await provider.verifyTransaction(req.body.data.id);
-        if (verified?.data?.meta?.account_id) {
-          accountId = verified.data.meta.account_id;
-          req.body.data = { ...req.body.data, ...verified.data };
-        }
-      } catch (err) {
-        console.warn('Flutterwave verifyTransaction fallback error:', err.message);
+    let eventType = String(req.body.event || 'UNKNOWN_EVENT');
+
+    // Normalize Flutterwave charge.completed based on data.status
+    if (eventType === 'charge.completed') {
+      const chargeStatus = String(req.body.data?.status || '').toLowerCase();
+      if (chargeStatus === 'successful' || chargeStatus === '') {
+        eventType = 'charge.completed';
+      } else {
+        eventType = 'charge.failed';
       }
     }
 
-    // Fallback: extract UUID from tx_ref if present
-    if (!accountId && txRef) {
-      const uuidMatch = txRef.match(/([a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})/i);
+    const { providerEventId, providerTxId, checkoutReference } = deriveWebhookEventIdentity(
+      providerName,
+      eventType,
+      req.body,
+      rawPayload
+    );
+
+    // Best-effort accountId resolution (never blocks or rejects accountless webhooks)
+    let accountId = req.body.data?.meta?.account_id || req.body.data?.metadata?.account_id || req.body.account_id || null;
+
+    if (!accountId && checkoutReference) {
+      const uuidMatch = checkoutReference.match(/([a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})/i);
       if (uuidMatch) {
         accountId = uuidMatch[1];
+      } else {
+        try {
+          const pool = getPool();
+          const sessRes = await pool.query(
+            'SELECT account_id FROM checkout_sessions WHERE reference = $1 OR provider_reference = $1 LIMIT 1',
+            [checkoutReference]
+          );
+          if (sessRes.rows[0]?.account_id) {
+            accountId = sessRes.rows[0].account_id;
+          }
+        } catch {
+          // Non-fatal: worker resolves attribution authoritatively after provider verification
+        }
       }
     }
-    
-    // Do NOT allow unverified customer.email fallback on failed charges (prevents cross-tenant PAST_DUE DoS - USF-03)
-    const isFailedEvent = eventType === 'charge.failed' || eventType.includes('fail') || eventType.includes('declined');
-    if (!accountId && !isFailedEvent && req.body.data?.customer?.email) {
-      const pool = getPool();
-      const accRes = await pool.query('SELECT account_id FROM accounts WHERE email = $1', [req.body.data.customer.email]);
-      if (accRes.rows.length > 0) {
-        accountId = accRes.rows[0].account_id;
-      }
-    }
-    
-    if (!accountId) {
-      console.warn('Webhook received with no resolvable accountId');
-      return res.status(400).json({ error: 'Unresolvable account_id in payment webhook' });
-    }
-    
-    const idempotencyKey = req.headers['idempotency-key']?.toString() || txRef || providerEventId;
+
     const webhookPayload = { ...req.body, _provider: providerName };
 
-    await handleWebhook(providerName, providerEventId, eventType, accountId, idempotencyKey, webhookPayload);
-    
-    // Return 200 immediately, async worker handles the rest
+    await handleWebhook(
+      providerName,
+      providerEventId,
+      eventType,
+      accountId,
+      `${providerName}:${providerEventId}`,
+      webhookPayload,
+      { checkoutReference, providerTxId }
+    );
+
+    // Return 200 immediately; outbox worker performs authoritative provider verification
     res.status(200).send('OK');
   } catch (err) {
     next(err);

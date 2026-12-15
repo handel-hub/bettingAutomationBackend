@@ -3,6 +3,7 @@ import { Router } from 'express';
 import { revoke } from '../domain/revocation/service.mjs';
 import { adminLogin, verifyAdminSession } from './service.mjs';
 import { ipRateLimiter, authAccountRateLimiter } from '../api/middleware/rate-limiter.mjs';
+import { listDeadLetterEvents, replayDeadLetterEvent } from '../domain/payment/outbox-dlq-service.mjs';
 
 const router = Router();
 
@@ -77,6 +78,28 @@ router.post('/licenses/:id/revoke', requireAdmin('LICENSE_ADMIN'), async (req, r
     // @ts-ignore
     await revoke('LICENSE', req.params.id, 'admin_license_revocation', { type: 'ADMIN', id: req.admin.adminId });
     res.json({ success: true });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.get('/payments/dead-letters', requireAdmin('SUPPORT'), async (req, res, next) => {
+  try {
+    const events = await listDeadLetterEvents({
+      limit: req.query.limit ? Number(req.query.limit) : 50,
+      offset: req.query.offset ? Number(req.query.offset) : 0
+    });
+    res.json({ events });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.post('/payments/dead-letters/:eventId/replay', requireAdmin('SUPER_ADMIN'), async (req, res, next) => {
+  try {
+    // @ts-ignore
+    const result = await replayDeadLetterEvent(req.params.eventId, req.admin);
+    res.json(result);
   } catch (err) {
     next(err);
   }
