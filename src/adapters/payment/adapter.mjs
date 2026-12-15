@@ -230,54 +230,61 @@ export function initializePaymentAdapter(providerOrSecretKey, options = {}) {
       const paystack = new Paystack(paystackSecret);
 
       const p = {
-        async createCheckoutSession(accountId, planId, returnUrl, billingInterval = 'monthly') {
-          let email = `${accountId}@bettingautomation.io`; 
-          let amount = 1000000; // ₦10,000 in Kobo default
+        async createCheckoutSession(accountId, planId, returnUrl, billingInterval = 'monthly', extra = {}) {
+          let email = extra?.customerEmail || `${accountId}@bettingautomation.io`;
+          let amount = Number.isInteger(extra?.amountMinor) && extra.amountMinor > 0 ? extra.amountMinor : null;
           const interval = (billingInterval || 'monthly').toLowerCase();
-          
-          try {
-            const { findById } = await import('../../domain/account/repository.mjs');
-            const acc = await findById(undefined, accountId);
-            if (acc?.email) {
-              email = acc.email;
-            }
-            
-            const { getPool } = await import('../../persistence/connection.mjs');
-            const pool = getPool();
-            const spRes = await pool.query('SELECT monthly_price, annual_price FROM subscription_plans WHERE LOWER(plan_id) = LOWER($1)', [planId]);
-            if (spRes.rows.length > 0) {
-              const majorPrice = interval === 'annual' ? Number(spRes.rows[0].annual_price) : Number(spRes.rows[0].monthly_price);
-              amount = Math.round(majorPrice * 100);
-            } else {
-              const planRes = await pool.query('SELECT limits FROM plan_entitlements WHERE plan_id = $1', [planId]);
-              if (planRes.rows.length > 0 && planRes.rows[0].limits?.price) {
-                amount = Math.round(Number(planRes.rows[0].limits.price) * 100);
+
+          if (!amount) {
+            try {
+              const { findById } = await import('../../domain/account/repository.mjs');
+              const acc = await findById(undefined, accountId);
+              if (acc?.email && !extra?.customerEmail) {
+                email = acc.email;
               }
+
+              const { getPool } = await import('../../persistence/connection.mjs');
+              const pool = getPool();
+              const spRes = await pool.query('SELECT monthly_price, annual_price FROM subscription_plans WHERE LOWER(plan_id) = LOWER($1) AND is_active = true', [planId]);
+              if (spRes.rows.length > 0) {
+                const majorPrice = interval === 'annual' ? Number(spRes.rows[0].annual_price) : Number(spRes.rows[0].monthly_price);
+                if (Number.isFinite(majorPrice) && majorPrice > 0) {
+                  amount = Math.round(majorPrice * 100);
+                }
+              }
+            } catch {
+              // Handled by fail-closed check below
             }
-          } catch {
-            // Fallback
           }
-          
+
+          if (!amount || !Number.isFinite(amount) || amount <= 0) {
+            throw new Error(`Unable to resolve valid checkout price for plan "${planId}"`);
+          }
+
           let sanitizedReturnUrl = returnUrl;
           if (typeof sanitizedReturnUrl === 'string' && sanitizedReturnUrl.includes('127.0.0.1')) {
             sanitizedReturnUrl = sanitizedReturnUrl.replace('127.0.0.1', 'localhost');
           }
 
-          const response = await paystack.transaction.initialize({
+          const initPayload = {
             email,
             amount,
             callback_url: sanitizedReturnUrl,
+            ...(extra?.reference ? { reference: String(extra.reference) } : {}),
+            ...(extra?.currency ? { currency: String(extra.currency).toUpperCase() } : {}),
             metadata: {
               account_id: accountId,
               plan_id: planId,
               billing_interval: interval
             }
-          });
-          
+          };
+
+          const response = await paystack.transaction.initialize(initPayload);
+
           if (!response.status) {
             throw new Error(`Paystack error: ${response.message}`);
           }
-          
+
           return response.data.authorization_url;
         },
         async createSubscription(customerId, planId) {
@@ -336,8 +343,9 @@ export function initializePaymentAdapter(providerOrSecretKey, options = {}) {
 
   console.log('Initializing stub payment provider (TEST MODE)');
   const stub = {
-    async createCheckoutSession(accountId, planId, returnUrl) {
-      return `https://checkout.provider.com/${planId}?account=${accountId}`;
+    async createCheckoutSession(accountId, planId, returnUrl, billingInterval = 'monthly', extra = {}) {
+      const refPart = extra?.reference ? `&tx_ref=${encodeURIComponent(extra.reference)}` : '';
+      return `https://checkout.provider.com/${planId}?account=${accountId}${refPart}`;
     },
     async createSubscription(customerId, planId) {
       return { id: `sub_${Date.now()}` };

@@ -8,8 +8,8 @@ import {
   applyPaymentSuccess
 } from '../../domain/billing/service.mjs';
 import { getSubscriptionPlansCatalog } from '../../domain/plans/service.mjs';
-import { initiateCheckout, recordCheckoutBinding, getCheckoutBinding } from '../../domain/payment/service.mjs';
-import { getProvider } from '../../domain/payment/provider.mjs';
+import { createCheckoutSnapshot } from '../../domain/payment/service.mjs';
+import { verifyAndRecordPayment } from '../../domain/payment/verification-service.mjs';
 import { getPool } from '../../persistence/connection.mjs';
 import { signLicensePayload } from '../../domain/licensing/service.mjs';
 import { buildEnvelope } from '../../protocol/envelope.mjs';
@@ -77,20 +77,6 @@ async function handleCheckout(req, res, next) {
     const targetPlanId = (planId || planName || 'pro').toLowerCase();
     const interval = (billingInterval || 'monthly').toLowerCase();
 
-    const pool = getPool();
-    const planRes = await pool.query('SELECT * FROM subscription_plans WHERE LOWER(plan_id) = $1 AND is_active = true', [targetPlanId]);
-    const plan = planRes.rows[0];
-    if (!plan) {
-      return res.status(400).json({
-        code: 'INVALID_PLAN',
-        error: `Unknown or inactive subscription plan: ${targetPlanId}`
-      });
-    }
-
-    const amount = interval === 'annual' ? Number(plan.annual_price) : Number(plan.monthly_price);
-    const resolvedPlanName = plan.name;
-    const resolvedPlanId = plan.plan_id;
-
     const effectiveReturnUrl = returnUrl || 'http://localhost:3000/workspace/billing';
     try {
       const parsedReturnUrl = new URL(String(effectiveReturnUrl));
@@ -101,81 +87,26 @@ async function handleCheckout(req, res, next) {
       return res.status(400).json({ code: 'INVALID_RETURN_URL', error: 'Invalid returnUrl format' });
     }
 
-    // Check persisted idempotency key first (INT-007)
-    const existingSess = await pool.query(
-      `SELECT session_id, status, action, reference
-       FROM checkout_sessions
-       WHERE account_id = $1 AND idempotency_key = $2
-       LIMIT 1`,
-      [accountId, idempotencyKey.toString()]
-    );
-    if (existingSess.rows.length > 0) {
-      const s = existingSess.rows[0];
-      return res.json({
-        sessionId: s.session_id,
-        checkoutUrl: s.action?.url || null,
-        authorizationUrl: s.action?.url || null,
-        reference: s.reference,
-        accessCode: s.reference,
-        amount,
-        currency: 'NGN',
-        currencySymbol: '₦',
-        planName: resolvedPlanName,
-        billingInterval: interval,
-        status: s.status.toLowerCase(),
-      });
-    }
-
-    const checkoutUrl = await initiateCheckout(
+    const result = await createCheckoutSnapshot({
       accountId,
-      resolvedPlanId,
-      effectiveReturnUrl,
-      idempotencyKey.toString(),
-      interval
-    );
-
-    const txRefMatch = checkoutUrl.match(/[?&]tx_ref=([^&#]+)/);
-    const payMatch = checkoutUrl.match(/\/pay\/([^?&#]+)/);
-    const reference = txRefMatch ? decodeURIComponent(txRefMatch[1]) : (payMatch ? payMatch[1] : `flw_${accountId}_${Date.now()}`);
-
-    const actionPayload = { kind: 'redirect', url: checkoutUrl };
-    const insertedSess = await pool.query(
-      `INSERT INTO checkout_sessions (
-         account_id, plan_id, billing_interval, idempotency_key,
-         provider, reference, status, action
-       )
-       VALUES ($1, $2, $3, $4, $5, $6, 'REQUIRES_ACTION', $7)
-       ON CONFLICT (account_id, idempotency_key) DO UPDATE SET updated_at = now()
-       RETURNING session_id`,
-      [
-        accountId,
-        resolvedPlanId,
-        interval,
-        idempotencyKey.toString(),
-        process.env.PAYMENT_PROVIDER || 'paystack',
-        reference,
-        JSON.stringify(actionPayload),
-      ]
-    );
-
-    recordCheckoutBinding(reference, {
-      accountId,
-      planId: resolvedPlanId,
+      planId: targetPlanId,
       billingInterval: interval,
-      expectedAmount: amount
+      returnUrl: effectiveReturnUrl,
+      idempotencyKey: idempotencyKey.toString()
     });
 
     res.json({
-      sessionId: insertedSess.rows[0]?.session_id,
-      checkoutUrl,
-      authorizationUrl: checkoutUrl, // backward compatibility
-      reference,
-      accessCode: reference, // backward compatibility
-      amount,
-      currency: 'NGN',
-      currencySymbol: '₦',
-      planName: resolvedPlanName,
-      billingInterval: interval
+      sessionId: result.sessionId,
+      checkoutUrl: result.checkoutUrl,
+      authorizationUrl: result.authorizationUrl,
+      reference: result.reference,
+      accessCode: result.accessCode,
+      amount: result.amount,
+      currency: result.currency,
+      currencySymbol: result.currencySymbol,
+      planName: result.planName,
+      billingInterval: result.billingInterval,
+      ...(result.replayed ? { status: result.status } : {})
     });
   } catch (err) {
     next(err);
@@ -186,201 +117,48 @@ async function handleCheckout(req, res, next) {
 router.post('/checkout', operatorAuth, handleCheckout);
 router.post('/checkout/initialize', operatorAuth, handleCheckout);
 
-// Verification handler supporting /checkout/verify and /verify with dual-path instant activation
+// Verification handler supporting /checkout/verify and /verify with durable transaction recording
 async function handleVerify(req, res, next) {
   try {
     // @ts-ignore
     const accountId = req.accountId;
-    const { reference } = req.body;
+    const { reference, planId, billingInterval } = req.body || {};
 
     if (!reference) {
       return res.status(400).json({ error: 'Missing transaction reference' });
     }
 
-    const provider = getProvider();
-    let tx = null;
+    let outcome;
     try {
-      if (provider.verifyTransaction) {
-        tx = await provider.verifyTransaction(reference);
-      }
-    } catch (providerErr) {
-      return res.status(400).json({
+      outcome = await verifyAndRecordPayment({
+        reference: String(reference).trim(),
+        callerAccountId: accountId,
+        requestedPlanId: planId,
+        requestedBillingInterval: billingInterval,
+        source: 'verify_endpoint'
+      });
+    } catch (verifyErr) {
+      const status = verifyErr?.status || 400;
+      return res.status(status).json({
         verified: false,
-        error: providerErr.message || 'Payment provider verification failed'
+        ...(verifyErr?.code ? { code: verifyErr.code } : {}),
+        error: verifyErr?.message || 'Payment provider verification failed'
       });
     }
 
-    // Determine verification success (supporting both Flutterwave 'successful' and Paystack 'success')
-    const isSuccess = Boolean(
-      tx &&
-      (tx.status === 'success' || tx.status === true) &&
-      (!tx.data || tx.data.status === 'successful' || tx.data.status === 'success' || !tx.data.status)
-    );
-
-    if (!isSuccess) {
+    if (!outcome.verified) {
       const snapshot = await getBillingSnapshot(accountId);
-      return res.status(400).json({
+      const httpStatus = outcome.code === 'LICENSE_REVOKED' ? 403 : 400;
+      return res.status(httpStatus).json({
         verified: false,
-        error: 'Payment transaction was not successful or has not been completed',
+        ...(outcome.code ? { code: outcome.code } : {}),
+        ...(outcome.requiresReview ? { requiresReview: true } : {}),
+        error: outcome.error || 'Payment transaction was not successful or has not been completed',
         snapshot
       });
     }
 
-    let paymentResult = null;
-    if (isSuccess && accountId) {
-      const txMeta = tx.data?.meta || tx.data?.metadata || {};
-      const providerRef = String(tx.data?.tx_ref || tx.data?.reference || reference).trim();
-      const providerTxId = String(tx.data?.id || reference).trim();
-      const boundCheckout = getCheckoutBinding(String(reference).trim()) || getCheckoutBinding(providerRef);
-
-      // 1. Authoritative checkout initiation binding check
-      if (boundCheckout && boundCheckout.accountId && boundCheckout.accountId !== accountId) {
-        return res.status(403).json({
-          verified: false,
-          code: 'CROSS_TENANT_REFERENCE_DENIED',
-          error: 'Transaction reference was initiated by a different account'
-        });
-      }
-
-      // 2. Tenant isolation guard: if account_id is embedded in payment metadata, verify it matches
-      if (txMeta.account_id && txMeta.account_id !== accountId) {
-        return res.status(403).json({ error: 'Transaction belongs to a different account' });
-      }
-
-      // 3. Embedded UUID guard in reference / providerRef (e.g. flw_<uuid>_ or account=<uuid>)
-      const embeddedFlwMatch = providerRef.match(/^flw_([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})_/i) ||
-        String(reference).match(/^flw_([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})_/i);
-      const embeddedQueryMatch = providerRef.match(/[?&]account=([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i) ||
-        String(reference).match(/[?&]account=([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i);
-      const embeddedAccId = embeddedFlwMatch?.[1] || embeddedQueryMatch?.[1] || null;
-      if (embeddedAccId && embeddedAccId.toLowerCase() !== String(accountId).toLowerCase()) {
-        return res.status(403).json({
-          verified: false,
-          code: 'CROSS_TENANT_REFERENCE_DENIED',
-          error: 'Transaction reference is bound to a different account'
-        });
-      }
-
-      const pool = getPool();
-
-      // 4. Fallback tenant isolation guard: If metadata, checkout binding, and tx_ref lacked account_id, enforce customer email match
-      const hasAuthoritativeAccountBinding = Boolean(
-        (txMeta.account_id && txMeta.account_id === accountId) ||
-        (boundCheckout && boundCheckout.accountId === accountId) ||
-        (embeddedAccId && embeddedAccId.toLowerCase() === String(accountId).toLowerCase())
-      );
-
-      const txCustomerEmail = tx.data?.customer?.email ? String(tx.data.customer.email).trim().toLowerCase() : null;
-      if (!hasAuthoritativeAccountBinding && txCustomerEmail) {
-        const accRes = await pool.query('SELECT email FROM accounts WHERE account_id = $1', [accountId]);
-        const callerEmail = accRes.rows[0]?.email ? String(accRes.rows[0].email).trim().toLowerCase() : null;
-        if (callerEmail && txCustomerEmail !== callerEmail) {
-          return res.status(403).json({
-            verified: false,
-            code: 'CUSTOMER_EMAIL_MISMATCH',
-            error: 'Transaction customer email does not match authenticated account'
-          });
-        }
-      }
-
-      // 5. Prevent plan upgrade spoofing against initiated checkout binding
-      if (boundCheckout?.planId && !txMeta.plan_id && req.body.planId && String(req.body.planId).toLowerCase() !== boundCheckout.planId) {
-        return res.status(400).json({
-          verified: false,
-          code: 'PLAN_METADATA_MISMATCH',
-          error: `Requested plan (${req.body.planId}) does not match initiated checkout plan (${boundCheckout.planId})`
-        });
-      }
-
-      const planId = (txMeta.plan_id || boundCheckout?.planId || req.body.planId || 'pro').toLowerCase();
-      const billingInterval = (txMeta.billing_interval || boundCheckout?.billingInterval || req.body.billingInterval || 'monthly').toLowerCase();
-      const hasVerifiedPlanMeta = Boolean(txMeta.plan_id || boundCheckout?.planId);
-
-      // Verify transaction currency is NGN
-      const currency = String(tx.data?.currency || 'NGN').trim().toUpperCase();
-      if (currency !== 'NGN') {
-        return res.status(400).json({
-          verified: false,
-          code: 'CURRENCY_MISMATCH',
-          error: `Unsupported transaction currency: expected NGN, received ${currency}`
-        });
-      }
-
-      // Reject missing payment amounts (zero-trust: never default to 10000)
-      const rawAmountVal = tx.data?.charged_amount ?? tx.data?.amount;
-      if (rawAmountVal === undefined || rawAmountVal === null || Number.isNaN(Number(rawAmountVal)) || Number(rawAmountVal) <= 0) {
-        return res.status(400).json({
-          verified: false,
-          code: 'MISSING_PAYMENT_AMOUNT',
-          error: 'Verified transaction is missing a valid positive payment amount'
-        });
-      }
-
-      // Normalize Paystack minor units (Kobo: 100 Kobo = 1 NGN) vs Flutterwave major units
-      const isPaystack = Boolean(
-        tx.data?.authorization ||
-        tx.data?.domain ||
-        (!tx.data?.flw_ref && !tx.data?.charged_amount && tx.data?.status === 'success')
-      );
-      const rawAmount = Number(rawAmountVal);
-      const amount = isPaystack ? (rawAmount / 100) : rawAmount;
-      const receiptUrl = tx.data?.receipt_url || null;
-
-      const planRes = await pool.query('SELECT * FROM subscription_plans WHERE LOWER(plan_id) = $1 AND is_active = true', [planId]);
-      const plan = planRes.rows[0];
-
-      if (!plan) {
-        return res.status(400).json({
-          verified: false,
-          error: `Unknown or inactive subscription plan: ${planId}`
-        });
-      }
-
-      const expectedPrice = billingInterval === 'annual' ? Number(plan.annual_price) : Number(plan.monthly_price);
-      if (amount < expectedPrice) {
-        return res.status(400).json({
-          verified: false,
-          code: 'PAYMENT_AMOUNT_MISMATCH',
-          error: `Payment amount (${amount}) is insufficient for requested plan (${planId}: ${expectedPrice})`
-        });
-      }
-      // Prevent cross-tier plan spoofing (e.g. using a Starter Annual payment to claim Pro Monthly when provider metadata omits plan_id)
-      if (!hasVerifiedPlanMeta && amount !== expectedPrice) {
-        return res.status(400).json({
-          verified: false,
-          code: 'PLAN_METADATA_MISMATCH',
-          error: `Payment amount (${amount}) does not match exact price (${expectedPrice}) for unverified plan ${planId}`
-        });
-      }
-
-      const client = await pool.connect();
-      try {
-        await client.query('BEGIN');
-        paymentResult = await applyPaymentSuccess(client, {
-          accountId,
-          planId,
-          billingInterval,
-          amount,
-          reference: providerRef,
-          providerTxId,
-          receiptUrl
-        });
-        await client.query('COMMIT');
-      } catch (dbErr) {
-        await client.query('ROLLBACK');
-        if (dbErr && dbErr.code === 'PAYMENT_ALREADY_REDEEMED') {
-          return res.status(409).json({
-            verified: false,
-            code: 'PAYMENT_ALREADY_REDEEMED',
-            error: dbErr.message
-          });
-        }
-        throw dbErr;
-      } finally {
-        client.release();
-      }
-    }
-
+    const paymentResult = outcome.redemption;
     const snapshot = await getBillingSnapshot(accountId);
     const responseCapabilities = paymentResult?.capabilities || [
       'CAP_EXECUTE',

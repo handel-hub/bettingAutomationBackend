@@ -69,35 +69,47 @@ export class FlutterwaveAdapter {
    * @param {string} planId 
    * @param {string} returnUrl 
    * @param {string} [billingInterval='monthly']
+   * @param {{ reference?: string, amountMinor?: number, currency?: string, customerEmail?: string }} [extra]
    * @returns {Promise<string>} Checkout hosted link
    */
-  async createCheckoutSession(accountId, planId, returnUrl, billingInterval = 'monthly') {
-    let email = `${accountId}@bettingautomation.io`;
-    let amount = 10000; // Default ₦10,000 in major units (NGN)
+  async createCheckoutSession(accountId, planId, returnUrl, billingInterval = 'monthly', extra = {}) {
+    let email = extra?.customerEmail || `${accountId}@bettingautomation.io`;
+    let amount = Number.isInteger(extra?.amountMinor) && extra.amountMinor > 0
+      ? Number((extra.amountMinor / 100).toFixed(2))
+      : null;
 
-    try {
-      const { findById } = await import('../../domain/account/repository.mjs');
-      const acc = await findById(undefined, accountId);
-      if (acc?.email) {
-        email = acc.email;
-      }
-
-      const { getPool } = await import('../../persistence/connection.mjs');
-      const pool = getPool();
-      const planRes = await pool.query('SELECT monthly_price, annual_price FROM subscription_plans WHERE LOWER(plan_id) = LOWER($1)', [planId]);
-      if (planRes.rows.length > 0) {
-        amount = billingInterval === 'annual' ? Number(planRes.rows[0].annual_price) : Number(planRes.rows[0].monthly_price);
-      } else {
-        const entRes = await pool.query('SELECT limits FROM plan_entitlements WHERE plan_id = $1', [planId]);
-        if (entRes.rows.length > 0 && entRes.rows[0].limits?.price) {
-          amount = Number(entRes.rows[0].limits.price);
+    if (!amount) {
+      try {
+        const { findById } = await import('../../domain/account/repository.mjs');
+        const acc = await findById(undefined, accountId);
+        if (acc?.email && !extra?.customerEmail) {
+          email = acc.email;
         }
+
+        const { getPool } = await import('../../persistence/connection.mjs');
+        const pool = getPool();
+        const planRes = await pool.query('SELECT monthly_price, annual_price FROM subscription_plans WHERE LOWER(plan_id) = LOWER($1) AND is_active = true', [planId]);
+        if (planRes.rows.length > 0) {
+          const resolved = billingInterval === 'annual' ? Number(planRes.rows[0].annual_price) : Number(planRes.rows[0].monthly_price);
+          if (Number.isFinite(resolved) && resolved > 0) {
+            amount = resolved;
+          }
+        }
+      } catch {
+        // Handled by fail-closed check below (unless in explicit unit-test mock mode)
       }
-    } catch {
-      // Fallback to defaults
     }
 
-    const txRef = `flw_${accountId}_${planId}_${Date.now()}`;
+    if (!amount) {
+      if (this._isTestMockAllowed()) {
+        amount = 10000;
+      } else {
+        throw new Error(`Unable to resolve valid checkout price for plan "${planId}"`);
+      }
+    }
+
+    const txRef = extra?.reference ? String(extra.reference) : `flw_${accountId}_${planId}_${Date.now()}`;
+    const currency = String(extra?.currency || 'NGN').toUpperCase();
 
     if (this._isTestMockAllowed()) {
       return `https://checkout.flutterwave.com/v3/hosted/pay/${txRef}?account=${accountId}&plan=${planId}&amount=${amount}`;
@@ -117,7 +129,7 @@ export class FlutterwaveAdapter {
     const payload = {
       tx_ref: txRef,
       amount,
-      currency: 'NGN',
+      currency,
       redirect_url: sanitizedReturnUrl,
       meta: {
         account_id: accountId,

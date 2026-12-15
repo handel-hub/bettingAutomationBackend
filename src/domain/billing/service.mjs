@@ -267,32 +267,55 @@ export async function applyPaymentSuccess(client, {
     throw err;
   }
 
-  // 1. Ensure subscription row exists and is ACTIVE
-  const subCheck = await runner.query('SELECT subscription_id FROM subscriptions WHERE account_id = $1 ORDER BY current_period_end DESC, created_at DESC LIMIT 1', [accountId]);
+  // 1. Ensure subscription row exists and is ACTIVE (extend remaining unexpired period rather than resetting)
+  const subCheck = await runner.query(
+    'SELECT subscription_id, status, current_period_end FROM subscriptions WHERE account_id = $1 ORDER BY current_period_end DESC, created_at DESC LIMIT 1 FOR UPDATE',
+    [accountId]
+  );
   let subId;
+  let effectivePeriodEnd = null;
   if (subCheck.rows.length > 0) {
     subId = subCheck.rows[0].subscription_id;
+    const existingEnd = subCheck.rows[0].current_period_end ? new Date(subCheck.rows[0].current_period_end) : null;
+    const hasUnexpiredTime = Boolean(
+      existingEnd &&
+      existingEnd > new Date() &&
+      (subCheck.rows[0].status === 'ACTIVE' || subCheck.rows[0].status === 'CANCELLED')
+    );
+
     // Expire any other active subscriptions for this account to preserve partial unique index
     await runner.query(
       `UPDATE subscriptions SET status = 'EXPIRED', updated_at = now() WHERE account_id = $1 AND status = 'ACTIVE' AND subscription_id != $2`,
       [accountId, subId]
     );
-    await runner.query(
-      `UPDATE subscriptions SET status = 'ACTIVE', plan_id = $1, current_period_end = now() + interval '${periodInterval}', updated_at = now() WHERE subscription_id = $2`,
-      [canonicalPlanId, subId]
+    const updSub = await runner.query(
+      `UPDATE subscriptions
+       SET status = 'ACTIVE',
+           plan_id = $1,
+           billing_interval = $2,
+           cancelled_at = NULL,
+           cancel_at_period_end = false,
+           current_period_start = CASE WHEN $3::boolean THEN current_period_end ELSE now() END,
+           current_period_end = CASE WHEN $3::boolean THEN current_period_end + interval '${periodInterval}' ELSE now() + interval '${periodInterval}' END,
+           updated_at = now()
+       WHERE subscription_id = $4
+       RETURNING current_period_end`,
+      [canonicalPlanId, interval, hasUnexpiredTime, subId]
     );
+    effectivePeriodEnd = updSub.rows[0]?.current_period_end || null;
   } else {
     // Expire any existing active subscription before insert
     await runner.query(
       `UPDATE subscriptions SET status = 'EXPIRED', updated_at = now() WHERE account_id = $1 AND status = 'ACTIVE'`,
       [accountId]
     );
-    const subCode = providerSubId || `sub-${ref}`;
-    subId = subCode;
-    await runner.query(`
-      INSERT INTO subscriptions (account_id, provider_subscription_id, plan_id, status, current_period_start, current_period_end)
-      VALUES ($1, $2, $3, 'ACTIVE', now(), now() + interval '${periodInterval}')
-    `, [accountId, subCode, effectivePlanId]);
+    const insSub = await runner.query(`
+      INSERT INTO subscriptions (account_id, provider_subscription_id, plan_id, billing_interval, status, cancel_at_period_end, current_period_start, current_period_end)
+      VALUES ($1, $2, $3, $4, 'ACTIVE', false, now(), now() + interval '${periodInterval}')
+      RETURNING subscription_id, current_period_end
+    `, [accountId, providerSubId || null, effectivePlanId, interval]);
+    subId = insSub.rows[0].subscription_id;
+    effectivePeriodEnd = insSub.rows[0]?.current_period_end || null;
   }
 
   // 2. Ensure license row exists and is VALID
@@ -307,11 +330,11 @@ export async function applyPaymentSuccess(client, {
     );
     const updLicRes = await runner.query(`
       UPDATE licenses 
-      SET status = 'VALID', plan_id = $1, capabilities = $2, limits = $3, expires_at = now() + interval '${periodInterval}',
+      SET status = 'VALID', plan_id = $1, capabilities = $2, limits = $3, expires_at = COALESCE($4, now() + interval '${periodInterval}'),
           license_revision = license_revision + 1, updated_at = now()
-      WHERE license_id = $4 AND status != 'REVOKED'
+      WHERE license_id = $5 AND status != 'REVOKED'
       RETURNING expires_at
-    `, [canonicalPlanId, JSON.stringify(capabilities), JSON.stringify(limits), licenseKey]);
+    `, [canonicalPlanId, JSON.stringify(capabilities), JSON.stringify(limits), effectivePeriodEnd, licenseKey]);
     licenseExpiresAt = updLicRes.rows[0]?.expires_at || null;
   } else {
     // Expire any existing valid license before insert
@@ -321,9 +344,9 @@ export async function applyPaymentSuccess(client, {
     );
     const insLicRes = await runner.query(`
       INSERT INTO licenses (account_id, plan_id, status, capabilities, limits, issued_at, expires_at, license_revision)
-      VALUES ($1, $2, 'VALID', $3, $4, now(), now() + interval '${periodInterval}', 1)
+      VALUES ($1, $2, 'VALID', $3, $4, now(), COALESCE($5, now() + interval '${periodInterval}'), 1)
       RETURNING license_id, expires_at
-    `, [accountId, canonicalPlanId, JSON.stringify(capabilities), JSON.stringify(limits)]);
+    `, [accountId, canonicalPlanId, JSON.stringify(capabilities), JSON.stringify(limits), effectivePeriodEnd]);
     licenseKey = insLicRes.rows[0]?.license_id || licenseKey;
     licenseExpiresAt = insLicRes.rows[0]?.expires_at || null;
   }

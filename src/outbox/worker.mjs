@@ -112,10 +112,68 @@ export async function processOutboxEvent(event) {
           timestamp: new Date().toISOString()
         }, payload.accountId);
         return true;
+      } else if (event.event_type === 'ENTITLEMENT_GRANTED') {
+        try {
+          const { broadcast } = await import('../websocket/server.mjs');
+          if (payload.subPayload?.accountId) {
+            broadcast('SUBSCRIPTION_STATUS_CHANGED', payload.subPayload, payload.subPayload.accountId);
+          }
+          if (payload.licPayload?.accountId) {
+            broadcast('LICENSE_UPDATED', payload.licPayload, payload.licPayload.accountId);
+          }
+        } catch {
+          // Non-critical if websocket is not active
+        }
+        return true;
       } else if (event.event_type.startsWith('PAYMENT_') || event.event_type.startsWith('charge.')) {
         const isExplicitPaystack = payload._provider === 'paystack' || payload.provider === 'paystack';
         const isExplicitFlw = payload._provider === 'flutterwave' || payload.provider === 'flutterwave';
         const isFlw = isExplicitFlw || (!isExplicitPaystack && Boolean(payload.data?.flw_ref || (!payload.data?.channel && !payload.data?.authorization && payload.data?.charged_amount)));
+
+        // When a real provider adapter is active (non-stub/non-mock), verify independently via provider API
+        // and record durably in payment_transactions before granting entitlement.
+        let provider = null;
+        try {
+          const { getProvider } = await import('../domain/payment/provider.mjs');
+          provider = getProvider();
+        } catch {
+          provider = null;
+        }
+
+        const isMockMode = typeof provider?._isTestMockAllowed === 'function' && provider._isTestMockAllowed();
+        const isStubProvider = process.env.PAYMENT_PROVIDER === 'stub' && !isExplicitFlw && !isExplicitPaystack;
+
+        if (provider && typeof provider.verifyTransaction === 'function' && !isMockMode && !isStubProvider) {
+          const ref = String(payload.data?.tx_ref || payload.data?.reference || '').trim();
+          const txId = payload.data?.id !== undefined && payload.data?.id !== null ? String(payload.data.id).trim() : undefined;
+          if (ref || txId) {
+            const { verifyAndRecordPayment } = await import('../domain/payment/verification-service.mjs');
+            try {
+              await verifyAndRecordPayment({
+                reference: ref || String(txId),
+                providerTxId: txId,
+                providerName: isFlw ? 'flutterwave' : 'paystack',
+                requestedPlanId: payload.data?.meta?.plan_id || payload.data?.metadata?.plan_id || payload.plan_id,
+                requestedBillingInterval: payload.data?.meta?.billing_interval || payload.data?.metadata?.billing_interval,
+                source: 'webhook_worker',
+                providerInstance: provider
+              });
+              return true;
+            } catch (verifyErr) {
+              if (verifyErr?.code === 'PROVIDER_VERIFICATION_FAILED') {
+                throw verifyErr;
+              }
+              outboxLogger.warn({
+                event: 'payment_webhook_verification_rejected',
+                eventId: event.event_id,
+                code: verifyErr?.code,
+                error: verifyErr?.message
+              }, `Webhook verification rejected (${verifyErr?.code || 'ERROR'}): ${verifyErr?.message}`);
+              return true;
+            }
+          }
+        }
+
         const isFlwSuccess = (event.event_type === 'charge.completed' || event.event_type === 'PAYMENT_SUCCESS') && (payload.data?.status === 'successful' || !payload.data?.status);
         const isPaystackSuccess = event.event_type === 'charge.success' || event.event_type === 'PAYMENT_SUCCESS';
 
