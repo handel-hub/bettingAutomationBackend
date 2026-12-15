@@ -3,6 +3,159 @@ import { setProvider } from '../../domain/payment/provider.mjs';
 import { FlutterwaveAdapter } from './flutterwave-adapter.mjs';
 import { Paystack } from 'paystack-sdk';
 import crypto from 'crypto';
+import { performance } from 'node:perf_hooks';
+import { rootLogger } from '../../utils/Logger.mjs';
+import { metrics } from '../../utils/metrics.mjs';
+import { isPlaceholderSecret } from '../../config/schema.mjs';
+
+const paystackLogger = rootLogger.child({ component: 'PaystackAdapter' });
+
+/**
+ * Sanitize error text from upstream HTTP responses so raw HTML/WAF pages or secrets are never leaked.
+ * @param {string} errText
+ * @param {string} contentType
+ * @param {Headers | null | undefined} headers
+ * @param {number} status
+ * @returns {string}
+ */
+function formatPaystackHttpError(errText, contentType, headers, status) {
+  const raw = String(errText || '').trim();
+  if (contentType.includes('text/html') || raw.startsWith('<')) {
+    const titleMatch = raw.match(/<title>([^<]+)<\/title>/i);
+    const rayMatch = raw.match(/Cloudflare Ray ID:\s*<strong>([^<]+)<\/strong>/i) || raw.match(/cf-ray:\s*([^\s<]+)/i);
+    const title = titleMatch ? titleMatch[1].trim() : 'Firewall / Edge Block';
+    const cfRayHeader = headers?.get ? headers.get('cf-ray') : null;
+    const rayId = rayMatch ? ` (Ray ID: ${rayMatch[1].trim()})` : (cfRayHeader ? ` (Ray ID: ${cfRayHeader})` : '');
+    return `Paystack verify API error HTTP_${status}: Edge gateway blocked request with "${title}"${rayId}`;
+  }
+
+  try {
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed.message === 'string' && parsed.message.trim()) {
+      return `Paystack verify API error HTTP_${status}: ${parsed.message.trim().slice(0, 200)}`;
+    }
+  } catch {
+    // Not JSON; fall through to safe truncated plain text
+  }
+
+  const safeText = raw.replace(/[\r\n\t]+/g, ' ').slice(0, 200);
+  return `Paystack verify API error HTTP_${status}${safeText ? `: ${safeText}` : ''}`;
+}
+
+/**
+ * Verify a transaction directly against Paystack's GET /transaction/verify/{reference} REST endpoint.
+ * Replaces the defective paystack-sdk call `paystack.transaction.verify({ reference })` which serialized
+ * an object into `/transaction/verify/[object Object]`.
+ *
+ * @param {string | number} transactionIdOrRef
+ * @param {{ secretKey: string, baseUrl?: string, timeoutMs?: number }} options
+ * @returns {Promise<{ status: true, message: string, data: Record<string, any> }>}
+ */
+export async function verifyPaystackTransaction(transactionIdOrRef, options) {
+  const secretKey = options?.secretKey;
+  if (!secretKey || typeof secretKey !== 'string') {
+    throw new Error('Paystack verification failed: secretKey is not configured');
+  }
+
+  if (typeof transactionIdOrRef !== 'string' && typeof transactionIdOrRef !== 'number') {
+    throw new Error('Paystack verification failed: transaction reference must be a non-empty string or number');
+  }
+  if (typeof transactionIdOrRef === 'number' && !Number.isFinite(transactionIdOrRef)) {
+    throw new Error('Paystack verification failed: transaction reference must be a finite number');
+  }
+
+  const ref = String(transactionIdOrRef).trim();
+  if (!ref || ref.includes('[object Object]')) {
+    throw new Error('Paystack verification failed: invalid transaction reference');
+  }
+
+  const baseUrl = String(options?.baseUrl || process.env.PAYSTACK_BASE_URL || 'https://api.paystack.co').replace(/\/+$/, '');
+  const timeoutMs = Number(options?.timeoutMs || process.env.PAYSTACK_TIMEOUT_MS || 15000);
+  const verifyUrl = `${baseUrl}/transaction/verify/${encodeURIComponent(ref)}`;
+
+  const start = performance.now();
+  let res;
+  try {
+    res = await fetch(verifyUrl, {
+      method: 'GET',
+      headers: {
+        'Authorization': `Bearer ${secretKey}`,
+        'Content-Type': 'application/json'
+      },
+      signal: AbortSignal.timeout(timeoutMs)
+    });
+  } catch (fetchErr) {
+    const elapsed = performance.now() - start;
+    const isTimeout = fetchErr?.name === 'TimeoutError' || fetchErr?.name === 'AbortError';
+    metrics.recordExternalFailure('paystack', '/transaction/verify', isTimeout ? 'TIMEOUT' : 'ERROR');
+    paystackLogger.error({
+      event: 'external_call_failed',
+      provider: 'paystack',
+      endpoint: '/transaction/verify',
+      isTimeout,
+      durationMs: Math.round(elapsed * 100) / 100,
+      reference: ref,
+      errMessage: fetchErr?.message
+    }, `Paystack verify call failed (${isTimeout ? 'TIMEOUT' : fetchErr?.message})`);
+    throw new Error(
+      isTimeout
+        ? `Paystack verify request timed out after ${timeoutMs}ms`
+        : `Paystack verify request failed: ${fetchErr?.message || 'Network error'}`
+    );
+  }
+
+  const elapsed = performance.now() - start;
+  metrics.recordExternalCall('paystack', '/transaction/verify', res.status, elapsed);
+  paystackLogger.info({
+    event: 'external_call_completed',
+    provider: 'paystack',
+    endpoint: '/transaction/verify',
+    statusCode: res.status,
+    durationMs: Math.round(elapsed * 100) / 100,
+    reference: ref
+  }, `Paystack verify HTTP ${res.status} (${elapsed.toFixed(1)}ms)`);
+
+  if (!res.ok) {
+    const errText = await res.text();
+    const contentType = res.headers?.get ? (res.headers.get('content-type') || '') : '';
+    throw new Error(formatPaystackHttpError(errText, contentType, res.headers, res.status));
+  }
+
+  let body;
+  try {
+    body = await res.json();
+  } catch {
+    throw new Error('Paystack verify API returned malformed JSON');
+  }
+
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    throw new Error('Paystack verify API returned malformed response payload');
+  }
+
+  if (body.status !== true) {
+    const msg = typeof body.message === 'string' && body.message.trim() ? body.message.trim() : 'Verification unsuccessful';
+    throw new Error(`Paystack verification failed: ${msg}`);
+  }
+
+  if (!body.data || typeof body.data !== 'object' || Array.isArray(body.data)) {
+    throw new Error('Paystack verify API response missing transaction data');
+  }
+
+  if (typeof body.data.status !== 'string' || !body.data.status.trim()) {
+    throw new Error('Paystack verify API response missing transaction data.status');
+  }
+
+  const normalizedTxStatus = body.data.status.trim().toLowerCase();
+  return {
+    ...body,
+    status: true,
+    message: typeof body.message === 'string' ? body.message : 'Verification successful',
+    data: {
+      ...body.data,
+      status: normalizedTxStatus
+    }
+  };
+}
 
 /**
  * Initializes the payment adapter.
@@ -36,11 +189,27 @@ export function initializePaymentAdapter(providerOrSecretKey, options = {}) {
   // 1. Flutterwave Provider
   if (providerType === 'flutterwave') {
     console.log('Initializing Flutterwave payment provider');
+    const webhookSecretHash =
+      config.FLW_WEBHOOK_SECRET_HASH ||
+      config.webhookSecretHash ||
+      config.WEBHOOK_SECRET_HASH ||
+      config.secretHash ||
+      config.FLW_SECRET_HASH ||
+      config.PAYMENT_WEBHOOK_SECRET;
+
+    const isTestStubAllowed = (config.NODE_ENV === 'test' || process.env.NODE_ENV === 'test') &&
+      (config.ALLOW_TEST_PAYMENT_STUB === 'true' || process.env.ALLOW_TEST_PAYMENT_STUB === 'true');
+
+    if (!isTestStubAllowed && isPlaceholderSecret(webhookSecretHash)) {
+      throw new Error('Flutterwave webhook secret hash cannot use a default or placeholder value');
+    }
+
     const flw = new FlutterwaveAdapter({
       secretKey: config.FLW_SECRET_KEY || config.secretKey,
       publicKey: config.FLW_PUBLIC_KEY || config.publicKey,
-      encryptionKey: config.FLW_ENCRYPTION_KEY || config.FLW_SECRET_HASH || config.encryptionKey,
-      webhookSecretHash: config.WEBHOOK_SECRET_HASH || config.FLW_WEBHOOK_SECRET_HASH || config.secretHash || config.FLW_SECRET_HASH || config.PAYMENT_WEBHOOK_SECRET,
+      // Strictly isolated: FLW_ENCRYPTION_KEY never falls back to FLW_SECRET_HASH
+      encryptionKey: config.FLW_ENCRYPTION_KEY || config.encryptionKey,
+      webhookSecretHash,
       baseUrl: config.FLW_BASE_URL || config.baseUrl
     });
     setProvider(flw);
@@ -146,9 +315,11 @@ export function initializePaymentAdapter(providerOrSecretKey, options = {}) {
           return null;
         },
         async verifyTransaction(transactionIdOrRef) {
-          const response = await paystack.transaction.verify({ reference: String(transactionIdOrRef) });
-          if (!response.status) throw new Error(response.message);
-          return response;
+          return verifyPaystackTransaction(transactionIdOrRef, {
+            secretKey: paystackSecret,
+            baseUrl: config.PAYSTACK_BASE_URL,
+            timeoutMs: config.PAYSTACK_TIMEOUT_MS
+          });
         }
       };
       setProvider(p);
