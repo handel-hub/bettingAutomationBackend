@@ -31,27 +31,54 @@ router.get('/', operatorAuth, async (req, res, next) => {
   }
 });
 
+function respondWithIntentRejection(res, result, fallbackMessage) {
+  if (result?.status === 'CHALLENGE_FAILED') {
+    return res.status(403).json({
+      error: { code: 'FORBIDDEN', message: result.message || fallbackMessage },
+    });
+  }
+  return res.status(400).json({
+    error: { code: 'VALIDATION', message: result?.message || fallbackMessage },
+  });
+}
+
 router.patch('/', operatorAuth, async (req, res, next) => {
   try {
     const accountId = req.accountId;
-    const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+    const rawName = req.body?.name;
+    const name = typeof rawName === 'string' ? rawName.trim() : '';
     if (!name) {
       return res.status(400).json({
         error: { code: 'VALIDATION', message: 'Name is required', fields: { name: 'Enter your name.' } },
       });
     }
-    await applySettingsIntent({
+    if (name.length > 255) {
+      return res.status(400).json({
+        error: {
+          code: 'VALIDATION',
+          message: 'Name must be 255 characters or fewer',
+          fields: { name: 'Use 255 characters or fewer.' },
+        },
+      });
+    }
+
+    const result = await applySettingsIntent(
       accountId,
-      intentType: 'UPDATE_PROFILE',
-      payload: { name },
-      currentSessionId: req.sessionId,
-      requestId: req.requestId,
-    });
+      { type: 'UPDATE_PROFILE', payload: { name } },
+      { currentSessionId: req.sessionId }
+    );
+    if (result?.status !== 'ACCEPTED') {
+      return respondWithIntentRejection(res, result, 'Unable to update profile');
+    }
+
     const pool = getPool();
     const { rows } = await pool.query(
       'SELECT account_id, email, email_verified_at FROM accounts WHERE account_id = $1',
       [accountId]
     );
+    if (rows.length === 0) {
+      return res.status(404).json({ error: { code: 'NOT_FOUND', message: 'Account not found' } });
+    }
     const row = rows[0];
     return res.status(200).json({
       id: row.account_id,
@@ -110,25 +137,47 @@ router.post('/email/confirm', operatorAuth, async (req, res, next) => {
 
 router.post('/password', operatorAuth, async (req, res, next) => {
   try {
-    const currentPassword = req.body?.currentPassword ?? req.body?.current_password;
-    const newPassword = req.body?.newPassword ?? req.body?.new_password;
-    const result = await applySettingsIntent({
-      accountId: req.accountId,
-      intentType: 'UPDATE_PASSWORD',
-      payload: { currentPassword, newPassword },
-      stepUpSecret: currentPassword,
-      currentSessionId: req.sessionId,
-      requestId: req.requestId,
-    });
-    if (result.status === 'CHALLENGE_FAILED') {
-      return res.status(403).json({
-        error: { code: 'FORBIDDEN', message: result.message || 'Current password is incorrect' },
+    const rawCurrent = req.body?.currentPassword ?? req.body?.current_password;
+    const rawNew = req.body?.newPassword ?? req.body?.new_password;
+    const currentPassword = typeof rawCurrent === 'string' ? rawCurrent : '';
+    const newPassword = typeof rawNew === 'string' ? rawNew : '';
+
+    if (!currentPassword) {
+      return res.status(400).json({
+        error: {
+          code: 'VALIDATION',
+          message: 'Current password is required',
+          fields: { currentPassword: 'Enter your current password.' },
+        },
       });
     }
-    if (result.status === 'REJECTED' || result.status === 'REQUIRES_STEP_UP') {
+    if (!newPassword || newPassword.length < 8) {
       return res.status(400).json({
-        error: { code: 'VALIDATION', message: result.message || 'Invalid password change request' },
+        error: {
+          code: 'VALIDATION',
+          message: 'New password must be at least 8 characters',
+          fields: { newPassword: 'Use at least 8 characters.' },
+        },
       });
+    }
+
+    const result = await applySettingsIntent(
+      req.accountId,
+      {
+        type: 'UPDATE_PASSWORD',
+        payload: { currentPassword, newPassword },
+        stepUpSecret: currentPassword,
+      },
+      { currentSessionId: req.sessionId }
+    );
+    if (result?.status !== 'ACCEPTED') {
+      return respondWithIntentRejection(
+        res,
+        result,
+        result?.status === 'CHALLENGE_FAILED'
+          ? 'Current password is incorrect'
+          : 'Invalid password change request'
+      );
     }
     return res.status(200).json({ updated: true });
   } catch (err) {
@@ -138,22 +187,46 @@ router.post('/password', operatorAuth, async (req, res, next) => {
 
 router.delete('/', operatorAuth, async (req, res, next) => {
   try {
-    const password = req.body?.password ?? req.body?.currentPassword;
-    const result = await applySettingsIntent({
-      accountId: req.accountId,
-      intentType: 'DELETE_ACCOUNT',
-      payload: { currentPassword: password },
-      stepUpSecret: password,
-      currentSessionId: req.sessionId,
-      requestId: req.requestId,
-    });
-    if (result.status === 'CHALLENGE_FAILED') {
-      return res.status(403).json({
-        error: { code: 'FORBIDDEN', message: result.message || 'Incorrect password confirmation' },
+    const rawPassword = req.body?.password ?? req.body?.currentPassword;
+    const password = typeof rawPassword === 'string' ? rawPassword : '';
+    if (!password) {
+      return res.status(400).json({
+        error: {
+          code: 'VALIDATION',
+          message: 'Current password confirmation is required',
+          fields: { password: 'Enter your password.' },
+        },
       });
+    }
+
+    const result = await applySettingsIntent(
+      req.accountId,
+      {
+        type: 'DELETE_ACCOUNT',
+        payload: { currentPassword: password },
+        stepUpSecret: password,
+      },
+      { currentSessionId: req.sessionId }
+    );
+    if (result?.status !== 'ACCEPTED') {
+      return respondWithIntentRejection(
+        res,
+        result,
+        result?.status === 'CHALLENGE_FAILED'
+          ? 'Incorrect password confirmation'
+          : 'Invalid account deletion request'
+      );
     }
     return res.status(200).json({ deleted: true, deletionScheduledAt: result.data?.deletionScheduledAt });
   } catch (err) {
+    if (err && typeof err === 'object' && err.code === 'CONFLICT') {
+      return res.status(err.status || err.statusCode || 409).json({
+        error: {
+          code: 'CONFLICT',
+          message: err.message || 'Active subscription must be cancelled before deleting your account',
+        },
+      });
+    }
     return next(err);
   }
 });

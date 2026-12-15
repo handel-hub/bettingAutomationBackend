@@ -147,16 +147,24 @@ export async function revoke(sessionId, reason) {
 
 /**
  * @param {string} sessionId 
- * @param {string} machineId 
+ * @param {string | null} [machineId=null] 
+ * @param {string | null} [accountId=null] 
  */
-export async function logout(sessionId, machineId = null) {
+export async function logout(sessionId, machineId = null, accountId = null) {
   const res = await withTransaction('READ COMMITTED', async (client) => {
     const sessRes = await client.query(`
       UPDATE sessions 
-      SET status = 'LOGGED_OUT'
-      WHERE session_id = $1 AND ($2::uuid IS NULL OR machine_id = $2)
+      SET status = 'LOGGED_OUT', updated_at = now()
+      WHERE session_id = $1
+        AND status = 'AUTHENTICATED'
+        AND ($2::uuid IS NULL OR machine_id = $2)
+        AND ($3::uuid IS NULL OR account_id = $3)
       RETURNING account_id, machine_id
-    `, [sessionId, machineId || null]);
+    `, [sessionId, machineId || null, accountId || null]);
+
+    if (sessRes.rows.length === 0) {
+      return null;
+    }
 
     await client.query(`
       UPDATE authorizations
@@ -164,24 +172,24 @@ export async function logout(sessionId, machineId = null) {
       WHERE session_id = $1 AND status = 'VALID'
     `, [sessionId]);
 
-    if (sessRes.rows.length > 0) {
-      const targetMachineId = machineId || sessRes.rows[0].machine_id;
-      if (targetMachineId) {
-        await client.query(`
-          UPDATE machine_session_states
-          SET session_generation = session_generation + 1, updated_at = now()
-          WHERE account_id = $1 AND machine_id = $2
-        `, [sessRes.rows[0].account_id, targetMachineId]);
-      }
+    const targetMachineId = machineId || sessRes.rows[0].machine_id;
+    if (targetMachineId) {
+      await client.query(`
+        UPDATE machine_session_states
+        SET session_generation = session_generation + 1, updated_at = now()
+        WHERE account_id = $1 AND machine_id = $2
+      `, [sessRes.rows[0].account_id, targetMachineId]);
     }
     return sessRes.rows[0];
   });
 
-  try {
-    const { closeWebSocketsForTarget } = await import('../../websocket/server.mjs');
-    closeWebSocketsForTarget({ sessionId });
-  } catch {
-    // ignore if ws server not initialized
+  if (res) {
+    try {
+      const { closeWebSocketsForTarget } = await import('../../websocket/server.mjs');
+      closeWebSocketsForTarget({ sessionId });
+    } catch {
+      // ignore if ws server not initialized
+    }
   }
   return res;
 }

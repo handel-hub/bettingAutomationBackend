@@ -3,6 +3,7 @@ import { Router } from 'express';
 import { authenticate } from '../../app/authenticate.mjs';
 import { buildEnvelope } from '../../protocol/envelope.mjs';
 import { ipRateLimiter, authAccountRateLimiter } from '../middleware/rate-limiter.mjs';
+import { operatorAuth } from '../middleware/operator-auth.mjs';
 
 const router = Router();
 
@@ -204,22 +205,33 @@ router.post('/verify-email/confirm', ipRateLimiter, authAccountRateLimiter, asyn
   }
 });
 
-router.post('/logout', async (req, res, next) => {
+router.post('/logout', operatorAuth, async (req, res, next) => {
   try {
-    const { operatorAuth } = await import('../middleware/operator-auth.mjs');
-    await new Promise((resolve, reject) => {
-      operatorAuth(req, res, (err) => (err ? reject(err) : resolve()));
-    });
-    if (res.headersSent) return;
+    // @ts-ignore
+    const sessionId = req.sessionId;
+    // @ts-ignore
+    const accountId = req.accountId;
+    // @ts-ignore
+    const machineId = req.machineId || null;
 
-    const { getPool } = await import('../../persistence/connection.mjs');
-    const pool = getPool();
-    const sessionId = req.auth?.sessionId || req.authContext?.sessionId;
-    if (sessionId) {
-      await pool.query(
-        `UPDATE sessions SET status = 'LOGGED_OUT', updated_at = now() WHERE session_id = $1`,
-        [sessionId]
-      );
+    if (!sessionId || !accountId) {
+      return res.status(401).json({
+        error: {
+          code: 'UNAUTHORIZED',
+          message: 'Operator authentication required. Valid session context missing.'
+        }
+      });
+    }
+
+    const { logout } = await import('../../domain/session/service.mjs');
+    const revoked = await logout(sessionId, machineId, accountId);
+    if (!revoked) {
+      return res.status(401).json({
+        error: {
+          code: 'UNAUTHORIZED',
+          message: 'Session is invalid, expired, or already logged out.'
+        }
+      });
     }
     return res.status(200).json({ loggedOut: true });
   } catch (err) {
