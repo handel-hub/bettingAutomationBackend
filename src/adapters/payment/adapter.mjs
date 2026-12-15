@@ -363,6 +363,21 @@ export async function paystackSubmitDisputeEvidence(providerDisputeId, evidence,
   };
 }
 
+export async function paystackListTransactions({ from = null, to = null, page = 1, perPage = 50 } = {}, options) {
+  const qs = new URLSearchParams();
+  qs.set('page', String(Math.max(1, Number(page) || 1)));
+  qs.set('perPage', String(Math.min(100, Math.max(1, Number(perPage) || 50))));
+  if (from) qs.set('from', new Date(from).toISOString());
+  if (to) qs.set('to', new Date(to).toISOString());
+  const body = await paystackRequest(`/transaction?${qs.toString()}`, { ...options, method: 'GET' });
+  const rows = Array.isArray(body.data) ? body.data : [];
+  return {
+    provider: 'paystack',
+    transactions: rows,
+    meta: body.meta || {}
+  };
+}
+
 /**
  * Initializes the payment adapter.
  * Supports Flutterwave, Paystack, and Stub providers.
@@ -437,34 +452,13 @@ export function initializePaymentAdapter(providerOrSecretKey, options = {}) {
 
       const p = {
         async createCheckoutSession(accountId, planId, returnUrl, billingInterval = 'monthly', extra = {}) {
-          let email = extra?.customerEmail || `${accountId}@bettingautomation.io`;
-          let amount = Number.isInteger(extra?.amountMinor) && extra.amountMinor > 0 ? extra.amountMinor : null;
+          const email = extra?.customerEmail || `${accountId}@bettingautomation.io`;
+          const amount = extra?.amountMinor;
           const interval = (billingInterval || 'monthly').toLowerCase();
 
-          if (!amount) {
-            try {
-              const { findById } = await import('../../domain/account/repository.mjs');
-              const acc = await findById(undefined, accountId);
-              if (acc?.email && !extra?.customerEmail) {
-                email = acc.email;
-              }
-
-              const { getPool } = await import('../../persistence/connection.mjs');
-              const pool = getPool();
-              const spRes = await pool.query('SELECT monthly_price, annual_price FROM subscription_plans WHERE LOWER(plan_id) = LOWER($1) AND is_active = true', [planId]);
-              if (spRes.rows.length > 0) {
-                const majorPrice = interval === 'annual' ? Number(spRes.rows[0].annual_price) : Number(spRes.rows[0].monthly_price);
-                if (Number.isFinite(majorPrice) && majorPrice > 0) {
-                  amount = Math.round(majorPrice * 100);
-                }
-              }
-            } catch {
-              // Handled by fail-closed check below
-            }
-          }
-
-          if (!amount || !Number.isFinite(amount) || amount <= 0) {
-            throw new Error(`Unable to resolve valid checkout price for plan "${planId}"`);
+          // Fail closed: adapter must never invent default prices or swallow DB lookup failures
+          if (!Number.isInteger(amount) || amount <= 0) {
+            throw new Error(`Fail-closed pricing violation: Paystack adapter requires positive integer extra.amountMinor for plan "${planId}"`);
           }
 
           let sanitizedReturnUrl = returnUrl;
@@ -487,8 +481,8 @@ export function initializePaymentAdapter(providerOrSecretKey, options = {}) {
 
           const response = await paystack.transaction.initialize(initPayload);
 
-          if (!response.status) {
-            throw new Error(`Paystack error: ${response.message}`);
+          if (!response.status || !response.data?.authorization_url) {
+            throw new Error(`Paystack error: ${response?.message || 'Missing authorization_url'}`);
           }
 
           return response.data.authorization_url;
@@ -557,6 +551,13 @@ export function initializePaymentAdapter(providerOrSecretKey, options = {}) {
         },
         async submitDisputeEvidence(providerDisputeId, evidence) {
           return paystackSubmitDisputeEvidence(providerDisputeId, evidence, {
+            secretKey: paystackSecret,
+            baseUrl: config.PAYSTACK_BASE_URL,
+            timeoutMs: config.PAYSTACK_TIMEOUT_MS
+          });
+        },
+        async listTransactions(params) {
+          return paystackListTransactions(params, {
             secretKey: paystackSecret,
             baseUrl: config.PAYSTACK_BASE_URL,
             timeoutMs: config.PAYSTACK_TIMEOUT_MS

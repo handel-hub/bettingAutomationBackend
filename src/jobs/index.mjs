@@ -6,13 +6,20 @@ import { scheduleSubscriptions } from './subscription-scheduler.mjs';
 import { cleanupStaleTransfers } from './transfer-cleanup.mjs';
 import { verifyAuditChain } from './audit-verification.mjs';
 import { syncLicenses } from './license-sync.mjs';
+import {
+  runPendingCheckoutSweep,
+  runPendingRefundSweep,
+  runProviderTransactionReconciliation
+} from '../domain/payment/reconciliation-service.mjs';
 
 export function initializeJobs() {
-  // 6 scheduled jobs
+  // Scheduled jobs coordinated across instances via PostgreSQL advisory locks + scheduled_jobs
   registerJob('nonce-purge', 60 * 1000, purgeNonces); // every 1 min
   registerJob('session-cleanup', 5 * 60 * 1000, cleanupSessions); // every 5 mins
   registerJob('subscription-scheduler', 60 * 60 * 1000, scheduleSubscriptions); // every 1 hour
-  // FTS Quarantined: registerJob('transfer-cleanup', 60 * 60 * 1000, cleanupStaleTransfers);
+  registerJob('payment-checkout-sweep', 5 * 60 * 1000, () => runPendingCheckoutSweep({ limit: 50 })); // every 5 mins
+  registerJob('payment-refund-sweep', 10 * 60 * 1000, () => runPendingRefundSweep({ limit: 50 })); // every 10 mins
+  registerJob('payment-tx-reconciliation', 60 * 60 * 1000, () => runProviderTransactionReconciliation({ maxPages: 3 })); // every 1 hour
   registerJob('audit-verification', 15 * 60 * 1000, verifyAuditChain); // every 15 mins
   registerJob('license-sync', 60 * 60 * 1000, syncLicenses); // every 1 hour
   

@@ -78,33 +78,24 @@ export class FlutterwaveAdapter {
       ? Number((extra.amountMinor / 100).toFixed(2))
       : null;
 
-    if (!amount) {
-      try {
-        const { findById } = await import('../../domain/account/repository.mjs');
-        const acc = await findById(undefined, accountId);
-        if (acc?.email && !extra?.customerEmail) {
-          email = acc.email;
-        }
-
-        const { getPool } = await import('../../persistence/connection.mjs');
-        const pool = getPool();
-        const planRes = await pool.query('SELECT monthly_price, annual_price FROM subscription_plans WHERE LOWER(plan_id) = LOWER($1) AND is_active = true', [planId]);
-        if (planRes.rows.length > 0) {
-          const resolved = billingInterval === 'annual' ? Number(planRes.rows[0].annual_price) : Number(planRes.rows[0].monthly_price);
-          if (Number.isFinite(resolved) && resolved > 0) {
-            amount = resolved;
-          }
-        }
-      } catch {
-        // Handled by fail-closed check below (unless in explicit unit-test mock mode)
+    if (!amount && !this._isTestMockAllowed()) {
+      const { findById } = await import('../../domain/account/repository.mjs');
+      const acc = await findById(undefined, accountId);
+      if (acc?.email && !extra?.customerEmail) {
+        email = acc.email;
       }
-    }
 
-    if (!amount) {
-      if (this._isTestMockAllowed()) {
-        amount = 10000;
-      } else {
-        throw new Error(`Unable to resolve valid checkout price for plan "${planId}"`);
+      const { getPool } = await import('../../persistence/connection.mjs');
+      const pool = getPool();
+      const planRes = await pool.query(
+        'SELECT monthly_price, annual_price FROM subscription_plans WHERE LOWER(plan_id) = LOWER($1) AND is_active = true',
+        [planId]
+      );
+      if (planRes.rows.length > 0) {
+        const resolved = billingInterval === 'annual' ? Number(planRes.rows[0].annual_price) : Number(planRes.rows[0].monthly_price);
+        if (Number.isFinite(resolved) && resolved > 0) {
+          amount = resolved;
+        }
       }
     }
 
@@ -112,11 +103,16 @@ export class FlutterwaveAdapter {
     const currency = String(extra?.currency || 'NGN').toUpperCase();
 
     if (this._isTestMockAllowed()) {
-      return `https://checkout.flutterwave.com/v3/hosted/pay/${txRef}?account=${accountId}&plan=${planId}&amount=${amount}`;
+      return `https://checkout.flutterwave.com/v3/hosted/pay/${txRef}?account=${accountId}&plan=${planId}&amount=${amount ?? 10000}`;
     }
 
     if (!this.secretKey || this.secretKey.includes('mock')) {
       throw new Error('FlutterwaveAdapter mock checkout URL generation is forbidden: secretKey is missing or uses a mock placeholder outside NODE_ENV=test with ALLOW_TEST_PAYMENT_STUB=true');
+    }
+
+    // Fail closed for real provider calls: valid positive plan/snapshot price is mandatory
+    if (!amount || !Number.isFinite(amount) || amount <= 0) {
+      throw new Error(`Fail-closed pricing violation: Unable to resolve valid checkout price for plan "${planId}"`);
     }
 
     // Defense-in-depth: Cloudflare WAF on api.flutterwave.com flags raw IP literals (127.0.0.1) as SSRF.
@@ -534,6 +530,23 @@ export class FlutterwaveAdapter {
       supported: false,
       mode: 'MANUAL_DASHBOARD_REQUIRED',
       reason: 'Flutterwave v3 adapter does not expose automated dispute evidence submission; manage evidence in the Flutterwave dashboard and record outcome locally.'
+    };
+  }
+
+  /**
+   * List recent Flutterwave transactions within a bounded date range for reconciliation.
+   * @param {{ from?: Date | string | null, to?: Date | string | null, page?: number }} [params]
+   */
+  async listTransactions({ from = null, to = null, page = 1 } = {}) {
+    const qs = new URLSearchParams();
+    qs.set('page', String(Math.max(1, Number(page) || 1)));
+    if (from) qs.set('from', new Date(from).toISOString().slice(0, 10));
+    if (to) qs.set('to', new Date(to).toISOString().slice(0, 10));
+    const body = await this._v3Request(`/transactions?${qs.toString()}`, { method: 'GET' });
+    return {
+      provider: 'flutterwave',
+      transactions: Array.isArray(body.data) ? body.data : [],
+      meta: body.meta || {}
     };
   }
 }

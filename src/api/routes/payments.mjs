@@ -1,7 +1,7 @@
 // @ts-check
 import { Router } from 'express';
 import { operatorAuth } from '../middleware/operator-auth.mjs';
-import { initiateCheckout } from '../../domain/payment/service.mjs';
+import { createCheckoutSnapshot } from '../../domain/payment/service.mjs';
 import { handleWebhook, deriveWebhookEventIdentity } from '../../domain/payment/webhook-handler.mjs';
 import { getProvider } from '../../domain/payment/provider.mjs';
 import { getPool } from '../../persistence/connection.mjs';
@@ -21,14 +21,20 @@ function escapeHtml(str) {
     .replace(/'/g, '&#39;');
 }
 
-// Endpoint for initiating a checkout (synchronous to provider, NO state mutation)
+// Canonical checkout initiation (delegates directly to createCheckoutSnapshot; rejects client-supplied amounts)
 router.post('/checkout', operatorAuth, async (req, res, next) => {
   try {
     // @ts-ignore
     const authenticatedAccountId = req.accountId;
-    const { accountId: bodyAccountId, planId, returnUrl } = req.body || {};
+    const { accountId: bodyAccountId, planId, planName, billingInterval = 'monthly', returnUrl, amount, amountMinor } = req.body || {};
     if (bodyAccountId && bodyAccountId !== authenticatedAccountId) {
       return res.status(403).json({ error: 'Cannot initiate checkout for a different account' });
+    }
+    if (amount !== undefined || amountMinor !== undefined) {
+      return res.status(400).json({
+        code: 'CLIENT_AMOUNT_FORBIDDEN',
+        error: 'Client-supplied checkout amount is not permitted'
+      });
     }
     const accountId = authenticatedAccountId;
     const idempotencyKey = req.headers['idempotency-key'] || req.body?.idempotencyKey;
@@ -38,8 +44,9 @@ router.post('/checkout', operatorAuth, async (req, res, next) => {
         error: 'Missing required Idempotency-Key header for checkout request'
       });
     }
-    
-    if (!accountId || !planId) {
+
+    const targetPlanId = planId || planName;
+    if (!accountId || !targetPlanId) {
       return res.status(400).json({ error: 'Missing accountId or planId' });
     }
 
@@ -52,10 +59,23 @@ router.post('/checkout', operatorAuth, async (req, res, next) => {
     } catch {
       return res.status(400).json({ code: 'INVALID_RETURN_URL', error: 'Invalid returnUrl format' });
     }
-    
-    const checkoutUrl = await initiateCheckout(accountId, planId, effectiveReturnUrl, idempotencyKey.toString());
-    
-    res.json({ checkoutUrl });
+
+    const result = await createCheckoutSnapshot({
+      accountId,
+      planId: String(targetPlanId),
+      billingInterval: String(billingInterval || 'monthly'),
+      returnUrl: effectiveReturnUrl,
+      idempotencyKey: idempotencyKey.toString()
+    });
+
+    res.json({
+      sessionId: result.sessionId,
+      checkoutUrl: result.checkoutUrl,
+      reference: result.reference,
+      amount: result.amount,
+      currency: result.currency,
+      billingInterval: result.billingInterval
+    });
   } catch (err) {
     next(err);
   }

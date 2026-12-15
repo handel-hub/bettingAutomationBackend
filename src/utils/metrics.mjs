@@ -24,6 +24,8 @@ class MetricsRegistry {
     this.outboxEvents = new Map();
     /** @type {Map<string, { count: number, totalMs: number, failures: number }>} */
     this.scheduledJobs = new Map();
+    /** @type {Map<string, number>} */
+    this.paymentEvents = new Map();
     /** @type {number} */
     this.activeWsConnections = 0;
   }
@@ -135,6 +137,15 @@ class MetricsRegistry {
   }
 
   /**
+   * @param {string} category
+   * @param {string} [outcome='ok']
+   */
+  recordPaymentEvent(category, outcome = 'ok') {
+    const key = `${category}:${outcome}`;
+    this.paymentEvents.set(key, (this.paymentEvents.get(key) || 0) + 1);
+  }
+
+  /**
    * Get telemetry JSON snapshot
    */
   getSnapshot() {
@@ -157,7 +168,8 @@ class MetricsRegistry {
       ),
       externalErrors: Object.fromEntries(this.externalErrors),
       outboxEvents: Object.fromEntries(this.outboxEvents),
-      scheduledJobs: Object.fromEntries(this.scheduledJobs)
+      scheduledJobs: Object.fromEntries(this.scheduledJobs),
+      paymentEvents: Object.fromEntries(this.paymentEvents)
     };
   }
 

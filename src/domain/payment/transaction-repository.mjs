@@ -76,7 +76,7 @@ export async function updateCheckoutSessionState(runner, sessionId, updates) {
     `UPDATE checkout_sessions
      SET ${fields.join(', ')}
      WHERE session_id = $${idx}
-       AND (status != 'SUCCEEDED' OR $${idx} IS NULL)
+       AND (status NOT IN ('SUCCEEDED', 'EXPIRED', 'CANCELLED') OR $${idx} IS NULL)
      RETURNING *`,
     values
   );

@@ -11,6 +11,12 @@ import {
   listAdminRefunds,
   listAdminDisputes
 } from '../domain/payment/adjustment-service.mjs';
+import {
+  runPendingCheckoutSweep,
+  runProviderTransactionReconciliation,
+  listReconciliationRuns,
+  listReconciliationDiscrepancies
+} from '../domain/payment/reconciliation-service.mjs';
 
 const router = Router();
 
@@ -171,6 +177,42 @@ router.post('/payments/disputes/:disputeId/evidence', requireAdmin('SUPER_ADMIN'
     // @ts-ignore
     const result = await adminSubmitDisputeEvidence(req.params.disputeId, req.body || {}, req.admin);
     res.json(result);
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.get('/payments/reconciliation/runs', requireAdmin('SUPPORT'), async (req, res, next) => {
+  try {
+    const runs = await listReconciliationRuns({ limit: req.query.limit ? Number(req.query.limit) : 30 });
+    res.json({ runs });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.get('/payments/reconciliation/discrepancies', requireAdmin('SUPPORT'), async (req, res, next) => {
+  try {
+    const discrepancies = await listReconciliationDiscrepancies({
+      status: req.query.status ? String(req.query.status) : null,
+      limit: req.query.limit ? Number(req.query.limit) : 50
+    });
+    res.json({ discrepancies });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.post('/payments/reconciliation/run', requireAdmin('SUPER_ADMIN'), async (req, res, next) => {
+  try {
+    const sweep = await runPendingCheckoutSweep({ limit: 50 });
+    const sync = await runProviderTransactionReconciliation({
+      providerName: req.body?.provider ? String(req.body.provider) : undefined,
+      from: req.body?.from,
+      to: req.body?.to,
+      maxPages: req.body?.maxPages ? Number(req.body.maxPages) : 3
+    });
+    res.json({ sweep, sync });
   } catch (err) {
     next(err);
   }

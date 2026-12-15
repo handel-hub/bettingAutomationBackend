@@ -111,7 +111,13 @@ async function handleCheckout(req, res, next) {
         error: 'Missing required Idempotency-Key header for checkout request'
       });
     }
-    const { planId, planName, billingInterval = 'monthly', returnUrl } = req.body || {};
+    const { planId, planName, billingInterval = 'monthly', returnUrl, amount, amountMinor } = req.body || {};
+    if (amount !== undefined || amountMinor !== undefined) {
+      return res.status(400).json({
+        code: 'CLIENT_AMOUNT_FORBIDDEN',
+        error: 'Client-supplied checkout amount is not permitted'
+      });
+    }
     const targetPlanId = (planId || planName || 'pro').toLowerCase();
     const interval = (billingInterval || 'monthly').toLowerCase();
 
