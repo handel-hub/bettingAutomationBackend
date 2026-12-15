@@ -4,6 +4,13 @@ import { revoke } from '../domain/revocation/service.mjs';
 import { adminLogin, verifyAdminSession } from './service.mjs';
 import { ipRateLimiter, authAccountRateLimiter } from '../api/middleware/rate-limiter.mjs';
 import { listDeadLetterEvents, replayDeadLetterEvent } from '../domain/payment/outbox-dlq-service.mjs';
+import {
+  initiateAdminRefund,
+  reconcileRefundStatus,
+  adminSubmitDisputeEvidence,
+  listAdminRefunds,
+  listAdminDisputes
+} from '../domain/payment/adjustment-service.mjs';
 
 const router = Router();
 
@@ -99,6 +106,70 @@ router.post('/payments/dead-letters/:eventId/replay', requireAdmin('SUPER_ADMIN'
   try {
     // @ts-ignore
     const result = await replayDeadLetterEvent(req.params.eventId, req.admin);
+    res.json(result);
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.get('/payments/refunds', requireAdmin('SUPPORT'), async (req, res, next) => {
+  try {
+    const refunds = await listAdminRefunds({
+      limit: req.query.limit ? Number(req.query.limit) : 50,
+      offset: req.query.offset ? Number(req.query.offset) : 0
+    });
+    res.json({ refunds });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.post('/payments/:paymentId/refund', requireAdmin('SUPER_ADMIN'), async (req, res, next) => {
+  try {
+    const idempotencyKey = req.headers['idempotency-key'] || req.body?.idempotencyKey;
+    const { amountMinor, currency, reason } = req.body || {};
+    // @ts-ignore
+    const result = await initiateAdminRefund({
+      paymentId: req.params.paymentId,
+      amountMinor: amountMinor !== undefined && amountMinor !== null ? Number(amountMinor) : undefined,
+      currency,
+      reason,
+      idempotencyKey: idempotencyKey ? String(idempotencyKey) : '',
+      // @ts-ignore
+      adminActor: req.admin
+    });
+    const statusCode = result.pendingConfirmation || result.ambiguousTimeout ? 202 : 200;
+    res.status(statusCode).json(result);
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.post('/payments/refunds/:refundId/reconcile', requireAdmin('SUPER_ADMIN'), async (req, res, next) => {
+  try {
+    const result = await reconcileRefundStatus(req.params.refundId);
+    res.json(result);
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.get('/payments/disputes', requireAdmin('SUPPORT'), async (req, res, next) => {
+  try {
+    const disputes = await listAdminDisputes({
+      limit: req.query.limit ? Number(req.query.limit) : 50,
+      offset: req.query.offset ? Number(req.query.offset) : 0
+    });
+    res.json({ disputes });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.post('/payments/disputes/:disputeId/evidence', requireAdmin('SUPER_ADMIN'), async (req, res, next) => {
+  try {
+    // @ts-ignore
+    const result = await adminSubmitDisputeEvidence(req.params.disputeId, req.body || {}, req.admin);
     res.json(result);
   } catch (err) {
     next(err);

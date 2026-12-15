@@ -365,4 +365,175 @@ export class FlutterwaveAdapter {
   async changeSubscriptionPlan(subscriptionId, newPlanId) {
     return { id: subscriptionId, plan: newPlanId };
   }
+
+  /**
+   * Shared Flutterwave v3 REST request helper with timeout & HTML/WAF sanitization.
+   * @param {string} endpoint
+   * @param {{ method?: string, body?: Record<string, any> | null }} [options]
+   */
+  async _v3Request(endpoint, options = {}) {
+    if (!this.secretKey || this.secretKey.includes('mock')) {
+      throw new Error('Flutterwave API call forbidden without valid secretKey');
+    }
+    const url = `${this.baseUrl}${endpoint}`;
+    const timeoutMs = Number(process.env.FLW_TIMEOUT_MS) || 15000;
+    const start = performance.now();
+    let res;
+    try {
+      res = await fetch(url, {
+        method: options.method || 'GET',
+        headers: {
+          'Authorization': `Bearer ${this.secretKey}`,
+          'Content-Type': 'application/json'
+        },
+        ...(options.body ? { body: JSON.stringify(options.body) } : {}),
+        signal: AbortSignal.timeout(timeoutMs)
+      });
+    } catch (fetchErr) {
+      const elapsed = performance.now() - start;
+      const isTimeout = fetchErr?.name === 'TimeoutError' || fetchErr?.name === 'AbortError';
+      metrics.recordExternalFailure('flutterwave', endpoint, isTimeout ? 'TIMEOUT' : 'ERROR');
+      const err = new Error(isTimeout ? `Flutterwave ${endpoint} timed out after ${timeoutMs}ms` : `Flutterwave ${endpoint} request failed: ${fetchErr?.message || 'Network error'}`);
+      // @ts-ignore
+      err.isTimeout = isTimeout;
+      // @ts-ignore
+      err.retryable = true;
+      // @ts-ignore
+      err.code = isTimeout ? 'PROVIDER_TIMEOUT' : 'PROVIDER_UNAVAILABLE';
+      flwLogger.error({ event: 'external_call_failed', provider: 'flutterwave', endpoint, isTimeout, durationMs: Math.round(elapsed * 100) / 100 }, err.message);
+      throw err;
+    }
+
+    const elapsed = performance.now() - start;
+    metrics.recordExternalCall('flutterwave', endpoint, res.status, elapsed);
+    if (!res.ok) {
+      const raw = await res.text();
+      const safe = raw.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 200);
+      const err = new Error(`Flutterwave ${endpoint} HTTP_${res.status}${safe ? `: ${safe}` : ''}`);
+      // @ts-ignore
+      err.statusCode = res.status;
+      // @ts-ignore
+      err.retryable = res.status >= 500 || res.status === 429;
+      throw err;
+    }
+
+    const body = await res.json();
+    if (!body || body.status !== 'success') {
+      const err = new Error(`Flutterwave ${endpoint} rejected: ${body?.message || 'Unknown error'}`);
+      // @ts-ignore
+      err.providerRejected = true;
+      throw err;
+    }
+    return body;
+  }
+
+  /**
+   * @param {string} rawStatus
+   */
+  _mapFlwRefundStatus(rawStatus) {
+    const s = String(rawStatus || '').trim().toLowerCase();
+    if (s === 'completed' || s === 'completed-mpgs' || s === 'succeeded') return 'SUCCEEDED';
+    if (s === 'failed' || s === 'declined') return 'FAILED';
+    return 'PENDING';
+  }
+
+  /**
+   * Initiate a refund via Flutterwave POST /v3/transactions/{id}/refund
+   * @param {{ providerTxId: string, amountMinor: number, currency?: string, merchantNote?: string }} params
+   */
+  async createRefund({ providerTxId, amountMinor, currency = 'NGN', merchantNote }) {
+    const txId = String(providerTxId || '').trim();
+    if (!txId || isNaN(Number(txId))) {
+      throw new Error('Flutterwave refunds require a numeric provider transaction ID');
+    }
+    const body = await this._v3Request(`/transactions/${encodeURIComponent(txId)}/refund`, {
+      method: 'POST',
+      body: {
+        amount: Number((Number(amountMinor) / 100).toFixed(2)),
+        ...(merchantNote ? { comments: merchantNote } : {})
+      }
+    });
+    const data = body.data || {};
+    const refundedMinor = data.amount_refunded !== undefined && data.amount_refunded !== null
+      ? Math.round(Number(data.amount_refunded) * 100)
+      : amountMinor;
+    return {
+      provider: 'flutterwave',
+      providerRefundId: data.id !== undefined && data.id !== null ? String(data.id) : null,
+      status: this._mapFlwRefundStatus(data.status),
+      rawStatus: String(data.status || 'pending'),
+      amountMinor: refundedMinor,
+      currency: String(currency || 'NGN').toUpperCase(),
+      raw: data
+    };
+  }
+
+  /**
+   * Look up a refund via Flutterwave GET /v3/refunds/{id}
+   * @param {string} providerRefundId
+   */
+  async verifyRefund(providerRefundId) {
+    const idStr = String(providerRefundId || '').trim();
+    if (!idStr) throw new Error('Flutterwave verifyRefund requires a providerRefundId');
+    const body = await this._v3Request(`/refunds/${encodeURIComponent(idStr)}`, { method: 'GET' });
+    const data = body.data || {};
+    const refundedMinor = data.amount_refunded !== undefined && data.amount_refunded !== null
+      ? Math.round(Number(data.amount_refunded) * 100)
+      : null;
+    return {
+      provider: 'flutterwave',
+      providerRefundId: data.id !== undefined && data.id !== null ? String(data.id) : idStr,
+      providerTxId: data.tx_id !== undefined && data.tx_id !== null ? String(data.tx_id) : null,
+      providerReference: data.flw_ref || null,
+      status: this._mapFlwRefundStatus(data.status),
+      rawStatus: String(data.status || 'pending'),
+      amountMinor: refundedMinor,
+      currency: String(data.currency || 'NGN').toUpperCase(),
+      raw: data
+    };
+  }
+
+  /**
+   * Look up a chargeback/dispute via Flutterwave GET /v3/chargebacks/{id}
+   * @param {string} providerDisputeId
+   */
+  async verifyDispute(providerDisputeId) {
+    const idStr = String(providerDisputeId || '').trim();
+    if (!idStr) throw new Error('Flutterwave verifyDispute requires a providerDisputeId');
+    const body = await this._v3Request(`/chargebacks/${encodeURIComponent(idStr)}`, { method: 'GET' });
+    const data = body.data || {};
+    const stage = String(data.stage || data.status || '').trim().toLowerCase();
+    let status = 'OPEN';
+    if (stage === 'won' || stage === 'declined') status = 'WON';
+    else if (stage === 'lost' || stage === 'accepted') status = 'LOST';
+    else if (stage === 'closed' || stage === 'resolved') status = 'CLOSED';
+    return {
+      provider: 'flutterwave',
+      providerDisputeId: data.id !== undefined && data.id !== null ? String(data.id) : idStr,
+      providerTxId: data.tx_id !== undefined && data.tx_id !== null ? String(data.tx_id) : null,
+      providerReference: data.flw_ref || data.tx_ref || null,
+      status,
+      rawStatus: stage || 'open',
+      resolution: data.status || null,
+      category: data.comment || null,
+      amountMinor: data.amount !== undefined && data.amount !== null ? Math.round(Number(data.amount) * 100) : null,
+      currency: String(data.currency || 'NGN').toUpperCase(),
+      dueAt: data.due_date || null,
+      resolvedAt: null,
+      providerCreatedAt: data.created_at || null,
+      raw: data
+    };
+  }
+
+  /**
+   * Flutterwave chargeback evidence submission requires manual dashboard handling or provider-specific upload;
+   * explicitly report unsupported instead of fabricating submission.
+   */
+  async submitDisputeEvidence() {
+    return {
+      supported: false,
+      mode: 'MANUAL_DASHBOARD_REQUIRED',
+      reason: 'Flutterwave v3 adapter does not expose automated dispute evidence submission; manage evidence in the Flutterwave dashboard and record outcome locally.'
+    };
+  }
 }

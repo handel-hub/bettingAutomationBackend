@@ -158,6 +158,212 @@ export async function verifyPaystackTransaction(transactionIdOrRef, options) {
 }
 
 /**
+ * Shared Paystack REST request helper with timeout, error sanitization, and telemetry.
+ * @param {string} endpoint
+ * @param {{ method?: string, body?: Record<string, any> | null, secretKey: string, baseUrl?: string, timeoutMs?: number }} options
+ */
+async function paystackRequest(endpoint, options) {
+  const secretKey = options?.secretKey;
+  if (!secretKey || typeof secretKey !== 'string') {
+    throw new Error(`Paystack ${endpoint} failed: secretKey is not configured`);
+  }
+  const baseUrl = String(options?.baseUrl || process.env.PAYSTACK_BASE_URL || 'https://api.paystack.co').replace(/\/+$/, '');
+  const timeoutMs = Number(options?.timeoutMs || process.env.PAYSTACK_TIMEOUT_MS || 15000);
+  const url = `${baseUrl}${endpoint}`;
+  const method = options?.method || 'GET';
+
+  const start = performance.now();
+  let res;
+  try {
+    res = await fetch(url, {
+      method,
+      headers: {
+        'Authorization': `Bearer ${secretKey}`,
+        'Content-Type': 'application/json'
+      },
+      ...(options?.body ? { body: JSON.stringify(options.body) } : {}),
+      signal: AbortSignal.timeout(timeoutMs)
+    });
+  } catch (fetchErr) {
+    const elapsed = performance.now() - start;
+    const isTimeout = fetchErr?.name === 'TimeoutError' || fetchErr?.name === 'AbortError';
+    metrics.recordExternalFailure('paystack', endpoint, isTimeout ? 'TIMEOUT' : 'ERROR');
+    paystackLogger.error({
+      event: 'external_call_failed',
+      provider: 'paystack',
+      endpoint,
+      isTimeout,
+      durationMs: Math.round(elapsed * 100) / 100,
+      errMessage: fetchErr?.message
+    }, `Paystack ${endpoint} call failed (${isTimeout ? 'TIMEOUT' : fetchErr?.message})`);
+    const err = new Error(
+      isTimeout
+        ? `Paystack ${endpoint} timed out after ${timeoutMs}ms`
+        : `Paystack ${endpoint} request failed: ${fetchErr?.message || 'Network error'}`
+    );
+    // @ts-ignore
+    err.isTimeout = isTimeout;
+    // @ts-ignore
+    err.retryable = true;
+    // @ts-ignore
+    err.code = isTimeout ? 'PROVIDER_TIMEOUT' : 'PROVIDER_UNAVAILABLE';
+    throw err;
+  }
+
+  const elapsed = performance.now() - start;
+  metrics.recordExternalCall('paystack', endpoint, res.status, elapsed);
+  paystackLogger.info({
+    event: 'external_call_completed',
+    provider: 'paystack',
+    endpoint,
+    statusCode: res.status,
+    durationMs: Math.round(elapsed * 100) / 100
+  }, `Paystack ${endpoint} HTTP ${res.status} (${elapsed.toFixed(1)}ms)`);
+
+  if (!res.ok) {
+    const errText = await res.text();
+    const contentType = res.headers?.get ? (res.headers.get('content-type') || '') : '';
+    const err = new Error(formatPaystackHttpError(errText, contentType, res.headers, res.status));
+    // @ts-ignore
+    err.statusCode = res.status;
+    // @ts-ignore
+    err.retryable = res.status >= 500 || res.status === 429;
+    throw err;
+  }
+
+  let body;
+  try {
+    body = await res.json();
+  } catch {
+    throw new Error(`Paystack ${endpoint} returned malformed JSON`);
+  }
+  if (!body || typeof body !== 'object' || body.status !== true) {
+    const msg = typeof body?.message === 'string' && body.message.trim() ? body.message.trim() : 'Request rejected by Paystack';
+    const err = new Error(`Paystack ${endpoint} failed: ${msg}`);
+    // @ts-ignore
+    err.providerRejected = true;
+    throw err;
+  }
+  return body;
+}
+
+/**
+ * Map Paystack refund status string to HANDEL refund status.
+ * Note: 'pending' / 'processing' / 'needs-attention' never auto-promote to SUCCEEDED.
+ * @param {string} rawStatus
+ */
+function mapPaystackRefundStatus(rawStatus) {
+  const s = String(rawStatus || '').trim().toLowerCase();
+  if (s === 'processed' || s === 'succeeded' || s === 'completed') return 'SUCCEEDED';
+  if (s === 'failed' || s === 'reversed') return 'FAILED';
+  if (s === 'processing') return 'PROCESSING';
+  return 'PENDING';
+}
+
+/**
+ * Map Paystack dispute status/resolution to HANDEL dispute status.
+ * @param {string} rawStatus
+ * @param {string | null} [resolution]
+ */
+function mapPaystackDisputeStatus(rawStatus, resolution = null) {
+  const resLower = String(resolution || '').trim().toLowerCase();
+  const stLower = String(rawStatus || '').trim().toLowerCase();
+  if (resLower === 'declined' || resLower === 'won') return 'WON';
+  if (resLower === 'merchant-accepted' || resLower === 'lost') return 'LOST';
+  if (stLower === 'resolved') return 'CLOSED';
+  if (stLower === 'awaiting-bank-feedback') return 'EVIDENCE_SUBMITTED';
+  return 'OPEN';
+}
+
+export async function paystackCreateRefund({ providerTxId, providerReference, amountMinor, currency, customerNote, merchantNote }, options) {
+  const tx = providerTxId || providerReference;
+  const body = await paystackRequest('/refund', {
+    ...options,
+    method: 'POST',
+    body: {
+      transaction: tx,
+      ...(amountMinor ? { amount: amountMinor } : {}),
+      ...(currency ? { currency } : {}),
+      ...(customerNote ? { customer_note: customerNote } : {}),
+      ...(merchantNote ? { merchant_note: merchantNote } : {})
+    }
+  });
+  const data = body.data || {};
+  return {
+    provider: 'paystack',
+    providerRefundId: data.id !== undefined && data.id !== null ? String(data.id) : null,
+    status: mapPaystackRefundStatus(data.status),
+    rawStatus: String(data.status || 'pending'),
+    amountMinor: data.amount !== undefined && data.amount !== null ? Math.round(Number(data.amount)) : amountMinor,
+    currency: String(data.currency || currency || 'NGN').toUpperCase(),
+    raw: data
+  };
+}
+
+export async function paystackVerifyRefund(providerRefundId, options) {
+  const idStr = String(providerRefundId || '').trim();
+  if (!idStr) throw new Error('Paystack verifyRefund requires a providerRefundId');
+  const body = await paystackRequest(`/refund/${encodeURIComponent(idStr)}`, { ...options, method: 'GET' });
+  const data = body.data || {};
+  return {
+    provider: 'paystack',
+    providerRefundId: data.id !== undefined && data.id !== null ? String(data.id) : idStr,
+    providerTxId: typeof data.transaction === 'object' ? (data.transaction?.id ? String(data.transaction.id) : null) : (data.transaction ? String(data.transaction) : null),
+    providerReference: typeof data.transaction === 'object' ? (data.transaction?.reference || null) : null,
+    status: mapPaystackRefundStatus(data.status),
+    rawStatus: String(data.status || 'pending'),
+    amountMinor: data.amount !== undefined && data.amount !== null ? Math.round(Number(data.amount)) : null,
+    currency: String(data.currency || 'NGN').toUpperCase(),
+    raw: data
+  };
+}
+
+export async function paystackVerifyDispute(providerDisputeId, options) {
+  const idStr = String(providerDisputeId || '').trim();
+  if (!idStr) throw new Error('Paystack verifyDispute requires a providerDisputeId');
+  const body = await paystackRequest(`/dispute/${encodeURIComponent(idStr)}`, { ...options, method: 'GET' });
+  const data = body.data || {};
+  return {
+    provider: 'paystack',
+    providerDisputeId: data.id !== undefined && data.id !== null ? String(data.id) : idStr,
+    providerTxId: data.transaction?.id !== undefined && data.transaction?.id !== null ? String(data.transaction.id) : null,
+    providerReference: data.transaction_reference || data.transaction?.reference || null,
+    status: mapPaystackDisputeStatus(data.status, data.resolution),
+    rawStatus: String(data.status || 'open'),
+    resolution: data.resolution || null,
+    category: data.category || null,
+    amountMinor: data.refund_amount !== undefined && data.refund_amount !== null ? Math.round(Number(data.refund_amount)) : (data.transaction?.amount ? Math.round(Number(data.transaction.amount)) : null),
+    currency: String(data.currency || data.transaction?.currency || 'NGN').toUpperCase(),
+    dueAt: data.dueAt || null,
+    resolvedAt: data.resolvedAt || null,
+    providerCreatedAt: data.createdAt || null,
+    raw: data
+  };
+}
+
+export async function paystackSubmitDisputeEvidence(providerDisputeId, evidence, options) {
+  const idStr = String(providerDisputeId || '').trim();
+  if (!idStr) throw new Error('Paystack submitDisputeEvidence requires a providerDisputeId');
+  const body = await paystackRequest(`/dispute/${encodeURIComponent(idStr)}/evidence`, {
+    ...options,
+    method: 'POST',
+    body: {
+      customer_email: evidence.customerEmail,
+      customer_name: evidence.customerName,
+      customer_phone: evidence.customerPhone,
+      service_details: evidence.serviceDetails,
+      ...(evidence.deliveryAddress ? { delivery_address: evidence.deliveryAddress } : {}),
+      ...(evidence.deliveryDate ? { delivery_date: evidence.deliveryDate } : {})
+    }
+  });
+  return {
+    supported: true,
+    submitted: true,
+    data: body.data || {}
+  };
+}
+
+/**
  * Initializes the payment adapter.
  * Supports Flutterwave, Paystack, and Stub providers.
  * Backward compatible with initializePaymentAdapter(secretKey).
@@ -323,6 +529,34 @@ export function initializePaymentAdapter(providerOrSecretKey, options = {}) {
         },
         async verifyTransaction(transactionIdOrRef) {
           return verifyPaystackTransaction(transactionIdOrRef, {
+            secretKey: paystackSecret,
+            baseUrl: config.PAYSTACK_BASE_URL,
+            timeoutMs: config.PAYSTACK_TIMEOUT_MS
+          });
+        },
+        async createRefund(params) {
+          return paystackCreateRefund(params, {
+            secretKey: paystackSecret,
+            baseUrl: config.PAYSTACK_BASE_URL,
+            timeoutMs: config.PAYSTACK_TIMEOUT_MS
+          });
+        },
+        async verifyRefund(providerRefundId) {
+          return paystackVerifyRefund(providerRefundId, {
+            secretKey: paystackSecret,
+            baseUrl: config.PAYSTACK_BASE_URL,
+            timeoutMs: config.PAYSTACK_TIMEOUT_MS
+          });
+        },
+        async verifyDispute(providerDisputeId) {
+          return paystackVerifyDispute(providerDisputeId, {
+            secretKey: paystackSecret,
+            baseUrl: config.PAYSTACK_BASE_URL,
+            timeoutMs: config.PAYSTACK_TIMEOUT_MS
+          });
+        },
+        async submitDisputeEvidence(providerDisputeId, evidence) {
+          return paystackSubmitDisputeEvidence(providerDisputeId, evidence, {
             secretKey: paystackSecret,
             baseUrl: config.PAYSTACK_BASE_URL,
             timeoutMs: config.PAYSTACK_TIMEOUT_MS

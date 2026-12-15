@@ -131,7 +131,52 @@ export async function processOutboxEvent(event) {
 
   return runWithContext(context, async () => {
     const paymentEventId = event.payment_event_id || payload?._paymentEventId || null;
-    const isPaymentEvent = event.event_type.startsWith('PAYMENT_') || event.event_type.startsWith('charge.');
+    const eventTypeLower = String(event.event_type || '').toLowerCase();
+    const isRefundEvent = eventTypeLower.startsWith('refund.');
+    const isDisputeEvent = eventTypeLower.startsWith('charge.dispute') || eventTypeLower.startsWith('chargeback.') || eventTypeLower.startsWith('dispute.');
+    const isReversalEvent = eventTypeLower.endsWith('.reversed') || eventTypeLower === 'payment_reversed';
+    const isPaymentEvent = !isRefundEvent && !isDisputeEvent && !isReversalEvent &&
+      (event.event_type.startsWith('PAYMENT_') || event.event_type.startsWith('charge.'));
+
+    // Handle refund, dispute/chargeback, and reversal webhooks OUTSIDE any outer DB transaction
+    if (isRefundEvent || isDisputeEvent || isReversalEvent) {
+      const isExplicitPaystack = payload._provider === 'paystack' || payload.provider === 'paystack';
+      const isExplicitFlw = payload._provider === 'flutterwave' || payload.provider === 'flutterwave';
+      const isFlw = isExplicitFlw || (!isExplicitPaystack && Boolean(payload.data?.flw_ref || payload.data?.tx_id !== undefined));
+      const providerName = isFlw ? 'flutterwave' : 'paystack';
+
+      const {
+        processRefundWebhookEvent,
+        processDisputeWebhookEvent,
+        processReversalWebhookEvent
+      } = await import('../domain/payment/adjustment-service.mjs');
+
+      let adjOutcome;
+      if (isRefundEvent) {
+        adjOutcome = await processRefundWebhookEvent(providerName, eventTypeLower, payload);
+      } else if (isDisputeEvent) {
+        adjOutcome = await processDisputeWebhookEvent(providerName, eventTypeLower, payload);
+      } else {
+        adjOutcome = await processReversalWebhookEvent(providerName, eventTypeLower, payload);
+      }
+
+      if (paymentEventId) {
+        await getPool().query(
+          `UPDATE payment_events
+           SET status = 'PROCESSED',
+               processed_at = now(),
+               payment_id = COALESCE(payment_id, $2),
+               account_id = COALESCE(account_id, $3)
+           WHERE event_id = $1`,
+          [
+            paymentEventId,
+            adjOutcome?.payment?.payment_id || null,
+            adjOutcome?.payment?.account_id || null
+          ]
+        );
+      }
+      return true;
+    }
 
     // Run authoritative provider verification OUTSIDE any outer DB transaction so HTTP calls
     // never hold a PostgreSQL connection idle.
