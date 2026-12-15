@@ -61,20 +61,63 @@ router.post('/checkout', operatorAuth, async (req, res, next) => {
   }
 });
 
-// Callback redirect target for customer browser after payment
-router.get('/callback', (req, res) => {
-  const reference = escapeHtml(req.query.reference || req.query.trxref || req.query.tx_ref || req.query.transaction_id || 'N/A');
-  const status = escapeHtml(req.query.status || 'success');
-  res.send(`
+// Callback redirect target for customer browser after payment.
+// Never trusts query ?status=success; reads persisted transaction/checkout state only.
+router.get('/callback', async (req, res, next) => {
+  try {
+    const rawRef = String(req.query.reference || req.query.trxref || req.query.tx_ref || '').trim();
+    const reference = escapeHtml(rawRef || 'N/A');
+    let persistedStatus = 'pending_verification';
+    let heading = 'Payment Verification Pending';
+
+    if (rawRef) {
+      const pool = getPool();
+      const txRes = await pool.query(
+        `SELECT financial_status, redemption_status
+         FROM payment_transactions
+         WHERE provider_reference = $1
+         ORDER BY created_at DESC LIMIT 1`,
+        [rawRef]
+      );
+      if (txRes.rows.length > 0) {
+        const tx = txRes.rows[0];
+        if (tx.redemption_status === 'REDEEMED') {
+          persistedStatus = 'verified_and_active';
+          heading = 'Payment Verified!';
+        } else if (tx.redemption_status === 'REQUIRES_REVIEW') {
+          persistedStatus = 'under_review';
+          heading = 'Payment Under Review';
+        } else if (tx.financial_status === 'FAILED' || tx.financial_status === 'REVERSED') {
+          persistedStatus = 'failed';
+          heading = 'Payment Failed';
+        } else {
+          persistedStatus = 'pending';
+        }
+      } else {
+        const chkRes = await pool.query(
+          `SELECT status FROM checkout_sessions WHERE reference = $1 ORDER BY created_at DESC LIMIT 1`,
+          [rawRef]
+        );
+        if (chkRes.rows.length > 0 && chkRes.rows[0].status === 'FAILED') {
+          persistedStatus = 'failed';
+          heading = 'Payment Failed';
+        }
+      }
+    }
+
+    res.send(`
     <html>
       <body style="font-family: sans-serif; text-align: center; padding-top: 50px;">
-        <h2>Payment Processed!</h2>
+        <h2>${heading}</h2>
         <p>Reference: ${reference}</p>
-        <p>Status: ${status}</p>
+        <p>Status: ${escapeHtml(persistedStatus)}</p>
         <p>You can close this window and return to your application.</p>
       </body>
     </html>
   `);
+  } catch (err) {
+    next(err);
+  }
 });
 
 // Endpoint for webhooks (async mutation via outbox)

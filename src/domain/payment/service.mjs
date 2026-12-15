@@ -87,9 +87,24 @@ export async function createCheckoutSnapshot({
     throw err;
   }
 
+  // Reject checkout upfront if the account's local license is administratively REVOKED (F-20).
+  // Keygen CE is retired and never consulted.
+  const licCheck = await pool.query(
+    `SELECT status FROM licenses WHERE account_id = $1 ORDER BY expires_at DESC NULLS LAST, created_at DESC LIMIT 1`,
+    [accountId]
+  );
+  if (licCheck.rows.length > 0 && licCheck.rows[0].status === 'REVOKED') {
+    const err = new Error('License has been administratively revoked and cannot initiate new checkouts without administrator clearance');
+    // @ts-ignore
+    err.status = 403;
+    // @ts-ignore
+    err.code = 'LICENSE_REVOKED';
+    throw err;
+  }
+
   const expectedAmountMinor = Math.round(majorPrice * 100);
   const currency = String(plan.currency || 'NGN').trim().toUpperCase();
-  const taxRate = plan.tax_rate !== null && plan.tax_rate !== undefined ? Number(plan.tax_rate) : 0.075;
+  const taxRate = plan.tax_rate !== null && plan.tax_rate !== undefined ? Number(plan.tax_rate) : 0;
   const planName = String(plan.name || plan.plan_id);
   const requestHash = sha256(canonicalStringify({
     planId: plan.plan_id,

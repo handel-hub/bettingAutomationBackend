@@ -10,16 +10,17 @@ import { getPool } from '../../persistence/connection.mjs';
 export async function findSubscriptionByAccount(client, accountId) {
   const runner = client || getPool();
   const res = await runner.query(`
-    SELECT s.subscription_id, s.provider_subscription_id, s.plan_id, s.status,
-           s.current_period_start, s.current_period_end, s.cancelled_at,
+    SELECT s.subscription_id, s.provider_subscription_id, s.plan_id, s.billing_interval, s.status,
+           s.current_period_start, s.current_period_end, s.cancelled_at, s.cancel_at_period_end,
            pe.limits,
            sp.name as sp_name, sp.tagline, sp.description, sp.monthly_price, sp.annual_price,
+           sp.currency as sp_currency, sp.tax_rate as sp_tax_rate,
            sp.features as sp_features
     FROM subscriptions s
     LEFT JOIN plan_entitlements pe ON s.plan_id = pe.plan_id
     LEFT JOIN subscription_plans sp ON LOWER(s.plan_id) = LOWER(sp.plan_id)
     WHERE s.account_id = $1
-    ORDER BY s.created_at DESC LIMIT 1
+    ORDER BY s.current_period_end DESC NULLS LAST, s.created_at DESC LIMIT 1
   `, [accountId]);
   return res.rows[0] || null;
 }
@@ -51,13 +52,41 @@ export async function findInvoicesByAccount(client, accountId, limit = 20) {
  */
 export async function findLatestPaymentAuth(client, accountId) {
   const runner = client || getPool();
+  const txRes = await runner.query(`
+    SELECT provider, payment_channel, payment_method_summary
+    FROM payment_transactions
+    WHERE account_id = $1
+      AND financial_status IN ('SUCCESSFUL', 'CONFIRMED')
+      AND payment_method_summary IS NOT NULL
+    ORDER BY paid_at DESC NULLS LAST, created_at DESC
+    LIMIT 1
+  `, [accountId]);
+  if (txRes.rows.length > 0 && txRes.rows[0].payment_method_summary) {
+    return {
+      source: 'payment_transactions',
+      provider: txRes.rows[0].provider,
+      channel: txRes.rows[0].payment_channel,
+      summary: txRes.rows[0].payment_method_summary
+    };
+  }
   const res = await runner.query(`
     SELECT payload FROM outbox_events
-    WHERE event_type = 'charge.success'
-      AND (payload->'data'->'metadata'->>'account_id' = $1 OR payload->>'account_id' = $1)
+    WHERE event_type IN ('charge.success', 'charge.completed')
+      AND (payload->'data'->'metadata'->>'account_id' = $1 OR payload->'data'->'meta'->>'account_id' = $1 OR payload->>'account_id' = $1)
     ORDER BY created_at DESC LIMIT 1
   `, [accountId]);
-  return res.rows[0] || null;
+  if (res.rows.length === 0) return null;
+  const auth = res.rows[0].payload?.data?.authorization || res.rows[0].payload?.data?.card;
+  if (!auth || typeof auth !== 'object') return null;
+  return {
+    source: 'outbox_events',
+    summary: {
+      brand: auth.brand || auth.card_type || auth.type || null,
+      last4: auth.last4 || auth.last_4digits || null,
+      expMonth: auth.exp_month || null,
+      expYear: auth.exp_year || null
+    }
+  };
 }
 
 /**
@@ -70,9 +99,9 @@ export async function cancelSubscriptionInDb(client, accountId) {
   const runner = client || getPool();
   const res = await runner.query(`
     UPDATE subscriptions
-    SET status = 'CANCELLED', cancelled_at = now(), updated_at = now()
+    SET status = 'CANCELLED', cancel_at_period_end = true, cancelled_at = COALESCE(cancelled_at, now()), updated_at = now()
     WHERE account_id = $1 AND status = 'ACTIVE'
-    RETURNING current_period_end
+    RETURNING subscription_id, status, provider_subscription_id, current_period_end, cancelled_at, cancel_at_period_end
   `, [accountId]);
   return res.rows[0] || null;
 }
@@ -87,9 +116,9 @@ export async function resumeSubscriptionInDb(client, accountId) {
   const runner = client || getPool();
   const res = await runner.query(`
     UPDATE subscriptions
-    SET status = 'ACTIVE', cancelled_at = null, updated_at = now()
+    SET status = 'ACTIVE', cancel_at_period_end = false, cancelled_at = null, updated_at = now()
     WHERE account_id = $1 AND status = 'CANCELLED' AND current_period_end > now()
-    RETURNING current_period_end
+    RETURNING subscription_id, status, provider_subscription_id, current_period_end, cancel_at_period_end
   `, [accountId]);
   return res.rows[0] || null;
 }
@@ -113,7 +142,7 @@ export async function upsertInvoice(client, accountId, invoiceData) {
     receiptUrl,
     subtotal,
     taxAmount,
-    taxRate = 0.075,
+    taxRate = 0,
     planName,
     billingInterval,
     currencySymbol = '₦'

@@ -238,7 +238,7 @@ test('Flutterwave v3 Payment Gateway Test Suite', async (t) => {
   });
 
   // 6. Outbox Worker: Failed Flutterwave Payment Handling (Card Decline)
-  await t.test('6. Outbox Worker: charge.completed with status: failed marks subscription PAST_DUE and does not grant license', async () => {
+  await t.test('6. Outbox Worker: charge.completed with status: failed preserves ACTIVE subscription and does not grant license', async () => {
     const pool = getPool();
     const accountId = crypto.randomUUID();
     const email = `flw_failed_${Date.now()}@example.com`;
@@ -289,9 +289,9 @@ test('Flutterwave v3 Payment Gateway Test Suite', async (t) => {
     assert.strictEqual(processed, true);
     await completeEvent(event.event_id, true);
 
-    // Verify subscription status is marked PAST_DUE
+    // Verify active subscription is NOT speculatively marked PAST_DUE by an unrelated failed checkout
     const subRes = await pool.query('SELECT status FROM subscriptions WHERE account_id = $1', [accountId]);
-    assert.strictEqual(subRes.rows[0].status, 'PAST_DUE', 'Failed payment must mark subscription PAST_DUE');
+    assert.strictEqual(subRes.rows[0].status, 'ACTIVE', 'Unrelated failed checkout must not mark active subscription PAST_DUE');
 
     // Verify NO new license was issued
     const licRes = await pool.query('SELECT * FROM licenses WHERE account_id = $1', [accountId]);
@@ -299,12 +299,12 @@ test('Flutterwave v3 Payment Gateway Test Suite', async (t) => {
   });
 
   // 7. Callback Route Test
-  await t.test('7. GET /api/v1/payments/callback supports Flutterwave tx_ref and status query parameters', async () => {
+  await t.test('7. GET /api/v1/payments/callback ignores forged ?status=successful and reads persisted state', async () => {
     const res = await fetch(`${BASE_URL}/api/v1/payments/callback?tx_ref=flw_tx_12345&status=successful`);
     assert.strictEqual(res.status, 200);
     const text = await res.text();
-    assert.ok(text.includes('Payment Processed!'));
+    assert.ok(text.includes('Payment Verification Pending'));
     assert.ok(text.includes('flw_tx_12345'));
-    assert.ok(text.includes('successful'));
+    assert.ok(text.includes('pending_verification'));
   });
 });

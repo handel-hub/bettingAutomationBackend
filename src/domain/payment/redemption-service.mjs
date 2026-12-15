@@ -32,7 +32,7 @@ export async function emitPostCommitEntitlementEvents(events) {
  * @param {import('pg').PoolClient} client
  * @param {{ paymentId: string, providerSubId?: string | null, receiptUrl?: string | null, taxRate?: number }} params
  */
-export async function redeemPayment(client, { paymentId, providerSubId = null, receiptUrl = null, taxRate = 0.075 }) {
+export async function redeemPayment(client, { paymentId, providerSubId = null, receiptUrl = null, taxRate = 0 }) {
   const payRes = await client.query(
     `SELECT * FROM payment_transactions WHERE payment_id = $1 FOR UPDATE`,
     [paymentId]
@@ -247,7 +247,7 @@ export async function redeemPayment(client, { paymentId, providerSubId = null, r
   const planNameResolved = planCheckRes.rows[0]?.name || (effectivePlanId.charAt(0).toUpperCase() + effectivePlanId.slice(1));
   const resolvedTaxRate = planCheckRes.rows[0]?.tax_rate !== undefined && planCheckRes.rows[0]?.tax_rate !== null
     ? Number(planCheckRes.rows[0].tax_rate)
-    : Number(taxRate || 0.075);
+    : Number(taxRate || 0);
 
   let capabilities = ['CAP_AUTOMATION_START', 'CAP_AUTOMATION_STOP', 'CAP_FILE_UPLOAD', 'CAP_TACTICAL_BET', 'CAP_CASH_OUT', 'CAP_CONFIG_MODIFY'];
   let limits = { max_machines: 5, max_concurrent_browsers: 5, risk_tier: 'LOW' };
@@ -397,10 +397,16 @@ export async function redeemPayment(client, { paymentId, providerSubId = null, r
     licenseExpiresAt = insLicRes.rows[0].expires_at;
   }
 
-  // 4. Persist invoice linked 1:1 to payment_id & subscription_period_id using integer minor math
+  // 4. Persist invoice linked 1:1 to payment_id & subscription_period_id using integer minor math.
+  // Invoice reflects the purchased commercial amount (expected_amount_minor); excess overpayment is
+  // tracked separately on payment_transactions + payment_review_cases, and provider fees are never added.
   const paidMinor = Number(payment.paid_amount_minor);
-  const subtotalMinor = Math.round(paidMinor / (1 + resolvedTaxRate));
-  const taxAmountMinor = paidMinor - subtotalMinor;
+  const expectedMinor = payment.expected_amount_minor !== null && payment.expected_amount_minor !== undefined
+    ? Number(payment.expected_amount_minor)
+    : null;
+  const invoiceAmountMinor = expectedMinor !== null && expectedMinor > 0 ? expectedMinor : paidMinor;
+  const subtotalMinor = Math.round(invoiceAmountMinor / (1 + resolvedTaxRate));
+  const taxAmountMinor = invoiceAmountMinor - subtotalMinor;
   const invId = `inv-${payment.provider}-${payment.provider_tx_id}`.slice(0, 100);
   const invReference = String(payment.provider_reference || payment.provider_tx_id);
 
@@ -419,7 +425,7 @@ export async function redeemPayment(client, { paymentId, providerSubId = null, r
       invId,
       payment.account_id,
       invReference,
-      (paidMinor / 100).toFixed(2),
+      (invoiceAmountMinor / 100).toFixed(2),
       payment.currency,
       payment.paid_at,
       receiptUrl || null,
@@ -431,7 +437,7 @@ export async function redeemPayment(client, { paymentId, providerSubId = null, r
       payment.payment_id,
       subscriptionPeriodId,
       payment.provider,
-      paidMinor,
+      invoiceAmountMinor,
       subtotalMinor,
       taxAmountMinor
     ]

@@ -18,19 +18,33 @@ export async function getBillingSnapshot(accountId) {
   // 1. Fetch Subscription, Entitlements & Subscription Plan catalog metadata
   const sub = await findSubscriptionByAccount(undefined, accountId);
 
-  const planPrice = sub?.monthly_price ? Number(sub.monthly_price) : (sub?.limits?.price || 10000);
-  const billingInterval = sub?.limits?.interval || 'Monthly';
-  const planName = sub?.sp_name || (sub?.plan_id ? (sub.plan_id.charAt(0).toUpperCase() + sub.plan_id.slice(1).toLowerCase()) : 'Pro');
-  const currentPlanId = sub?.plan_id ? sub.plan_id.toLowerCase() : 'pro';
+  const rawInterval = sub?.billing_interval ? String(sub.billing_interval).toLowerCase() : null;
+  const billingInterval = sub
+    ? (rawInterval === 'annual' ? 'Annual' : (rawInterval === 'monthly' ? 'Monthly' : (sub?.limits?.interval || null)))
+    : null;
+  const planPrice = sub
+    ? (rawInterval === 'annual'
+        ? (sub.annual_price !== null && sub.annual_price !== undefined ? Number(sub.annual_price) : null)
+        : (sub.monthly_price !== null && sub.monthly_price !== undefined ? Number(sub.monthly_price) : (sub?.limits?.price !== undefined ? Number(sub.limits.price) : null)))
+    : null;
+  const planName = sub
+    ? (sub.sp_name || (sub.plan_id ? (sub.plan_id.charAt(0).toUpperCase() + sub.plan_id.slice(1).toLowerCase()) : null))
+    : null;
+  const currentPlanId = sub?.plan_id ? sub.plan_id.toLowerCase() : null;
+  const currency = sub?.sp_currency || 'NGN';
 
-  // 2. Fetch Invoices with statutory tax and fiscal breakdown
+  // 2. Fetch Invoices with persisted tax and fiscal breakdown (never fabricate 7.5% VAT)
   const invRows = await findInvoicesByAccount(undefined, accountId, 20);
 
   const invoices = invRows.map(r => {
     const gross = Number(r.amount);
-    const taxRate = r.tax_rate !== null && r.tax_rate !== undefined ? Number(r.tax_rate) : 0.075;
-    const subtotal = r.subtotal !== null && r.subtotal !== undefined ? Number(r.subtotal) : Math.round((gross / (1 + taxRate)) * 100) / 100;
-    const taxAmount = r.tax_amount !== null && r.tax_amount !== undefined ? Number(r.tax_amount) : Math.round((gross - subtotal) * 100) / 100;
+    const taxRate = r.tax_rate !== null && r.tax_rate !== undefined ? Number(r.tax_rate) : 0;
+    const subtotal = r.subtotal !== null && r.subtotal !== undefined
+      ? Number(r.subtotal)
+      : Math.round((gross / (1 + taxRate)) * 100) / 100;
+    const taxAmount = r.tax_amount !== null && r.tax_amount !== undefined
+      ? Number(r.tax_amount)
+      : Math.round((gross - subtotal) * 100) / 100;
     return {
       id: r.id,
       reference: r.reference,
@@ -41,27 +55,25 @@ export async function getBillingSnapshot(accountId) {
       taxRate,
       planName: r.plan_name || planName,
       billingInterval: r.billing_interval || billingInterval,
-      currency: r.currency || 'NGN',
+      currency: r.currency || currency,
       currencySymbol: r.currency_symbol || '₦',
       status: r.status,
       receiptUrl: r.receipt_url
     };
   });
 
-  // 3. Fetch latest payment event to infer card info if available
+  // 3. Fetch latest verified payment method metadata without fabricating card details
   const latestPayEvent = await findLatestPaymentAuth(undefined, accountId);
 
   let paymentMethod = null;
-  if (latestPayEvent) {
-    const authData = latestPayEvent.payload?.data?.authorization;
-    if (authData) {
-      paymentMethod = {
-        cardBrand: authData.brand || authData.card_type || 'Mastercard',
-        last4: authData.last4 || '4081',
-        expMonth: authData.exp_month || '12',
-        expYear: authData.exp_year || '2028'
-      };
-    }
+  const summary = latestPayEvent?.summary;
+  if (summary && (summary.brand || summary.last4)) {
+    paymentMethod = {
+      cardBrand: summary.brand || null,
+      last4: summary.last4 || null,
+      expMonth: summary.expMonth || null,
+      expYear: summary.expYear || null
+    };
   }
 
   // Determine available actions
@@ -85,7 +97,7 @@ export async function getBillingSnapshot(accountId) {
     currentPlan: planName,
     currentPlanId,
     price: planPrice,
-    currency: 'NGN',
+    currency,
     currencySymbol: '₦',
     status: sub
       ? (sub.status === 'ACTIVE'
@@ -111,24 +123,148 @@ export async function getBillingSnapshot(accountId) {
 
 /**
  * Cancel auto-renewal of subscription at period end.
- * @param {string} accountId 
+ * Distinguishes local prepaid subscriptions from provider-managed recurring subscriptions
+ * and never fabricates provider cancellation or expiration dates.
+ *
+ * @param {string} accountId
+ * @param {{ provider?: any }} [deps]
  * @returns {Promise<Object>}
  */
-export async function cancelSubscription(accountId) {
+export async function cancelSubscription(accountId, deps = {}) {
+  const existing = await findSubscriptionByAccount(undefined, accountId);
+  if (!existing) {
+    const err = new Error('No subscription found to cancel');
+    // @ts-ignore
+    err.status = 404;
+    // @ts-ignore
+    err.code = 'SUBSCRIPTION_NOT_FOUND';
+    throw err;
+  }
+
+  if (existing.status === 'CANCELLED') {
+    return {
+      status: 'Cancelled',
+      expirationDate: existing.current_period_end || null,
+      providerCancelled: false,
+      billingModel: existing.provider_subscription_id ? 'provider_recurring' : 'local_prepaid',
+      alreadyCancelled: true
+    };
+  }
+
+  if (existing.status !== 'ACTIVE') {
+    const err = new Error(`Cannot cancel subscription in status: ${existing.status}`);
+    // @ts-ignore
+    err.status = 409;
+    // @ts-ignore
+    err.code = 'SUBSCRIPTION_NOT_ACTIVE';
+    throw err;
+  }
+
+  let providerCancelled = false;
+  if (existing.provider_subscription_id) {
+    const provider = deps.provider;
+    if (provider && typeof provider.cancelSubscription === 'function') {
+      const res = await provider.cancelSubscription(existing.provider_subscription_id);
+      if (!res || (res.status && String(res.status).toLowerCase() !== 'cancelled' && String(res.status).toLowerCase() !== 'disabled')) {
+        const err = new Error('Payment provider rejected subscription cancellation');
+        // @ts-ignore
+        err.status = 502;
+        // @ts-ignore
+        err.code = 'PROVIDER_CANCELLATION_FAILED';
+        throw err;
+      }
+      providerCancelled = true;
+    } else {
+      const err = new Error('Provider-side recurring cancellation is not supported for this subscription');
+      // @ts-ignore
+      err.status = 501;
+      // @ts-ignore
+      err.code = 'PROVIDER_CANCELLATION_UNSUPPORTED';
+      throw err;
+    }
+  }
+
   const row = await cancelSubscriptionInDb(undefined, accountId);
+  if (!row) {
+    const err = new Error('Subscription could not be cancelled');
+    // @ts-ignore
+    err.status = 409;
+    // @ts-ignore
+    err.code = 'SUBSCRIPTION_NOT_ACTIVE';
+    throw err;
+  }
 
   return {
     status: 'Cancelled',
-    expirationDate: row?.current_period_end || new Date(Date.now() + 30 * 86400000).toISOString()
+    expirationDate: row.current_period_end || null,
+    providerCancelled,
+    billingModel: existing.provider_subscription_id ? 'provider_recurring' : 'local_prepaid'
   };
 }
 
 /**
  * Resume auto-renewal of cancelled subscription.
- * @param {string} accountId 
+ * Validates eligibility and requires provider confirmation for provider-managed subscriptions
+ * before clearing `cancelled_at` or changing status.
+ *
+ * @param {string} accountId
+ * @param {{ provider?: any }} [deps]
  * @returns {Promise<Object>}
  */
-export async function resumeSubscription(accountId) {
+export async function resumeSubscription(accountId, deps = {}) {
+  const existing = await findSubscriptionByAccount(undefined, accountId);
+  if (!existing) {
+    const err = new Error('Cannot resume a non-existent subscription');
+    // @ts-ignore
+    err.status = 404;
+    // @ts-ignore
+    err.code = 'SUBSCRIPTION_NOT_FOUND';
+    throw err;
+  }
+
+  if (existing.status === 'ACTIVE' && !existing.cancelled_at) {
+    return {
+      status: 'Active',
+      renewalDate: existing.current_period_end || null,
+      providerResumed: false,
+      billingModel: existing.provider_subscription_id ? 'provider_recurring' : 'local_prepaid',
+      alreadyActive: true
+    };
+  }
+
+  const periodEnd = existing.current_period_end ? new Date(existing.current_period_end) : null;
+  if (existing.status !== 'CANCELLED' || !periodEnd || periodEnd <= new Date()) {
+    const err = new Error('Cannot resume an expired or non-cancelled subscription without payment');
+    // @ts-ignore
+    err.status = 402;
+    // @ts-ignore
+    err.code = 'SUBSCRIPTION_PERIOD_EXPIRED';
+    throw err;
+  }
+
+  let providerResumed = false;
+  if (existing.provider_subscription_id) {
+    const provider = deps.provider;
+    if (!provider || typeof provider.resumeSubscription !== 'function') {
+      const err = new Error('Provider-side recurring resumption is not supported; please complete a new checkout');
+      // @ts-ignore
+      err.status = 501;
+      // @ts-ignore
+      err.code = 'PROVIDER_RESUME_UNSUPPORTED';
+      throw err;
+    }
+    const res = await provider.resumeSubscription(existing.provider_subscription_id);
+    if (!res || (res.status && String(res.status).toLowerCase() !== 'active' && String(res.status).toLowerCase() !== 'resumed')) {
+      const err = new Error('Payment provider rejected subscription resumption');
+      // @ts-ignore
+      err.status = 502;
+      // @ts-ignore
+      err.code = 'PROVIDER_RESUME_FAILED';
+      throw err;
+    }
+    providerResumed = true;
+  }
+
   const row = await resumeSubscriptionInDb(undefined, accountId);
   if (!row) {
     const err = new Error('Cannot resume an expired or non-existent subscription without payment');
@@ -141,8 +277,164 @@ export async function resumeSubscription(accountId) {
 
   return {
     status: 'Active',
-    renewalDate: row.current_period_end
+    renewalDate: row.current_period_end || null,
+    providerResumed,
+    billingModel: existing.provider_subscription_id ? 'provider_recurring' : 'local_prepaid'
   };
+}
+
+/**
+ * Preview a subscription plan change without fabricating proration rules.
+ * @param {string} accountId
+ * @param {string} rawPlanId
+ */
+export async function previewSubscriptionChange(accountId, rawPlanId) {
+  const { getPool } = await import('../../persistence/connection.mjs');
+  const pool = getPool();
+  const [rawBase, rawInterval] = String(rawPlanId || '').trim().split(':');
+  const basePlanId = String(rawBase || '').trim().toLowerCase();
+  const interval = rawInterval ? String(rawInterval).trim().toLowerCase() : null;
+
+  if (!basePlanId) {
+    const err = new Error('planId is required');
+    // @ts-ignore
+    err.status = 400;
+    // @ts-ignore
+    err.code = 'VALIDATION';
+    throw err;
+  }
+  if (interval && interval !== 'monthly' && interval !== 'annual') {
+    const err = new Error(`Invalid billing interval: ${interval}`);
+    // @ts-ignore
+    err.status = 400;
+    // @ts-ignore
+    err.code = 'INVALID_BILLING_INTERVAL';
+    throw err;
+  }
+
+  const planRes = await pool.query(
+    `SELECT plan_id, monthly_price, annual_price, currency FROM subscription_plans WHERE LOWER(plan_id) = LOWER($1) AND is_active = true`,
+    [basePlanId]
+  );
+  if (planRes.rows.length === 0) {
+    const err = new Error('Target plan not found or inactive');
+    // @ts-ignore
+    err.status = 404;
+    // @ts-ignore
+    err.code = 'NOT_FOUND';
+    throw err;
+  }
+  const target = planRes.rows[0];
+  const sub = await findSubscriptionByAccount(pool, accountId);
+  const effectiveInterval = interval || (sub?.billing_interval ? String(sub.billing_interval).toLowerCase() : 'monthly');
+  const targetPrice = effectiveInterval === 'annual' ? Number(target.annual_price) : Number(target.monthly_price);
+
+  return {
+    fromPlanId: sub?.plan_id || 'none',
+    toPlanId: target.plan_id,
+    billingInterval: effectiveInterval,
+    currency: target.currency || 'NGN',
+    prorationSupported: false,
+    requiresPayment: true,
+    nextCharge: targetPrice,
+    effectiveAt: new Date().toISOString()
+  };
+}
+
+/**
+ * Validate and handle a subscription plan change request.
+ * Prevents arbitrary plan relabelling without payment/proration and is idempotent per Idempotency-Key.
+ *
+ * @param {string} accountId
+ * @param {string} rawPlanId
+ * @param {string} idempotencyKey
+ */
+export async function changeSubscriptionPlan(accountId, rawPlanId, idempotencyKey) {
+  const { withTransaction } = await import('../../persistence/transaction.mjs');
+  const [rawBase, rawInterval] = String(rawPlanId || '').trim().split(':');
+  const basePlanId = String(rawBase || '').trim().toLowerCase();
+  const normalizedInterval = rawInterval
+    ? (rawInterval.toLowerCase() === 'month' ? 'monthly' : rawInterval.toLowerCase())
+    : null;
+
+  if (!basePlanId) {
+    const err = new Error('plan_id is required');
+    // @ts-ignore
+    err.status = 400;
+    // @ts-ignore
+    err.code = 'VALIDATION';
+    throw err;
+  }
+
+  if (normalizedInterval && normalizedInterval !== 'monthly' && normalizedInterval !== 'annual') {
+    const err = new Error(`Unsupported billing interval: ${normalizedInterval}`);
+    // @ts-ignore
+    err.status = 400;
+    // @ts-ignore
+    err.code = 'INVALID_BILLING_INTERVAL';
+    throw err;
+  }
+
+  return withTransaction('READ COMMITTED', async (client) => {
+    await client.query('SELECT account_id FROM accounts WHERE account_id = $1 FOR UPDATE', [accountId]);
+
+    const planRes = await client.query(
+      `SELECT plan_id, monthly_price, annual_price, is_active FROM subscription_plans WHERE LOWER(plan_id) = LOWER($1) AND is_active = true`,
+      [basePlanId]
+    );
+    if (planRes.rows.length === 0) {
+      const err = new Error('Target subscription plan not found or inactive');
+      // @ts-ignore
+      err.status = 400;
+      // @ts-ignore
+      err.code = 'INVALID_PLAN';
+      throw err;
+    }
+    const targetPlan = planRes.rows[0];
+
+    const subRes = await client.query(
+      `SELECT subscription_id, plan_id, billing_interval, status, current_period_end, cancel_at_period_end
+       FROM subscriptions
+       WHERE account_id = $1 AND status = 'ACTIVE'
+       ORDER BY current_period_end DESC NULLS LAST, created_at DESC
+       LIMIT 1 FOR UPDATE`,
+      [accountId]
+    );
+    if (subRes.rows.length === 0) {
+      const err = new Error('No active subscription found');
+      // @ts-ignore
+      err.status = 404;
+      // @ts-ignore
+      err.code = 'NOT_FOUND';
+      throw err;
+    }
+    const current = subRes.rows[0];
+    const currentInterval = String(current.billing_interval || 'monthly').toLowerCase();
+    const targetInterval = normalizedInterval || currentInterval;
+
+    // Idempotent no-op if already on the exact target plan & billing interval
+    if (
+      String(current.plan_id).toLowerCase() === String(targetPlan.plan_id).toLowerCase() &&
+      currentInterval === targetInterval
+    ) {
+      return {
+        id: current.subscription_id,
+        planId: current.plan_id,
+        billingInterval: currentInterval,
+        status: current.status.toLowerCase(),
+        currentPeriodEnd: current.current_period_end,
+        cancelAtPeriodEnd: Boolean(current.cancel_at_period_end)
+      };
+    }
+
+    // Paid plan or interval switches require a verified payment checkout (no unbilled relabelling or invented proration)
+    const err = new Error('Plan or billing interval changes require completing a payment checkout; unbilled relabelling is not permitted');
+    // @ts-ignore
+    err.status = 402;
+    // @ts-ignore
+    err.code = 'PLAN_CHANGE_REQUIRES_PAYMENT';
+    throw err;
+  });
 }
 
 /**

@@ -1,6 +1,7 @@
 // @ts-check
 import crypto from 'crypto';
 import { withTransaction } from '../../persistence/transaction.mjs';
+import { getPool } from '../../persistence/connection.mjs';
 import { getProvider } from './provider.mjs';
 import { rootLogger } from '../../utils/Logger.mjs';
 import {
@@ -182,8 +183,19 @@ export async function verifyAndRecordPayment({
   providerInstance = undefined
 }) {
   const provider = providerInstance || getProvider();
+  let checkoutProvider = null;
+  if (!providerName && reference) {
+    try {
+      const preSess = await findCheckoutSessionByReference(getPool(), String(reference).trim());
+      if (preSess?.provider) {
+        checkoutProvider = String(preSess.provider).trim().toLowerCase();
+      }
+    } catch {
+      // Best-effort lookup; full check occurs inside transaction below
+    }
+  }
   const effectiveProviderName = /** @type {'paystack' | 'flutterwave' | 'stub'} */ (
-    providerName || process.env.PAYMENT_PROVIDER || 'paystack'
+    providerName || checkoutProvider || process.env.PAYMENT_PROVIDER || 'paystack'
   );
 
   if (typeof provider.verifyTransaction !== 'function') {
@@ -259,12 +271,12 @@ export async function verifyAndRecordPayment({
       renewalSub = null;
     }
 
+    // Require a trustworthy persisted HANDEL checkout or verified recurring subscription association
+    // for automated entitlement redemption. Email equality or caller-supplied accountId alone is insufficient.
+    const hasTrustedAssociation = Boolean(checkoutSession?.account_id || renewalSub?.account_id);
     const resolvedAccountId =
       checkoutSession?.account_id ||
-      metaAccountId ||
       renewalSub?.account_id ||
-      embeddedAccountId ||
-      callerAccountId ||
       null;
 
     // Tenant isolation checks for authenticated caller
@@ -382,12 +394,12 @@ export async function verifyAndRecordPayment({
       };
     }
 
-    // Determine authoritative commercial terms: checkout snapshot first, then renewal subscription, then plan lookup
+    // Determine authoritative commercial terms: checkout snapshot first, then renewal subscription.
+    // Never allow a caller-supplied planId to override a checkout or grant entitlement without checkout/renewal.
     const planId = String(
       checkoutSession?.plan_id ||
       renewalSub?.plan_id ||
       normalized.metadata?.plan_id ||
-      requestedPlanId ||
       ''
     ).trim().toLowerCase() || null;
 
@@ -395,7 +407,6 @@ export async function verifyAndRecordPayment({
       checkoutSession?.billing_interval ||
       renewalSub?.billing_interval ||
       normalized.metadata?.billing_interval ||
-      requestedBillingInterval ||
       'monthly'
     ).trim().toLowerCase();
 
@@ -405,7 +416,7 @@ export async function verifyAndRecordPayment({
       : null;
     let taxRate = checkoutSession?.tax_rate !== null && checkoutSession?.tax_rate !== undefined
       ? Number(checkoutSession.tax_rate)
-      : 0.075;
+      : 0;
     let planMissingOrInactive = false;
 
     if (expectedAmountMinor === null && planId) {
@@ -465,8 +476,17 @@ export async function verifyAndRecordPayment({
         }
       }
 
-      // Only transition a subscription to PAST_DUE if this was an actual recurring renewal failure for that subscription
-      if (normalized.financialStatus === 'FAILED' && renewalSub && renewalSub.status === 'ACTIVE') {
+      // Only transition a subscription to PAST_DUE if this was an actual verified recurring renewal failure
+      // for that subscription (never for an initial/manual checkout or unrelated failed attempt).
+      if (
+        normalized.financialStatus === 'FAILED' &&
+        !checkoutSession &&
+        renewalSub &&
+        renewalSub.status === 'ACTIVE' &&
+        renewalSub.provider_subscription_id &&
+        normalized.providerSubId &&
+        renewalSub.provider_subscription_id === normalized.providerSubId
+      ) {
         await client.query(
           `UPDATE subscriptions SET status = 'PAST_DUE', updated_at = now() WHERE subscription_id = $1 AND status = 'ACTIVE'`,
           [renewalSub.subscription_id]
@@ -533,8 +553,9 @@ export async function verifyAndRecordPayment({
       };
     }
 
-    if (!resolvedAccountId || planMissingOrInactive || expectedAmountMinor === null) {
-      const caseType = !resolvedAccountId ? 'UNATTRIBUTED_PAYMENT' : 'INACTIVE_PLAN';
+    if (!hasTrustedAssociation || !resolvedAccountId || planMissingOrInactive || expectedAmountMinor === null) {
+      const caseType = (!hasTrustedAssociation || !resolvedAccountId) ? 'UNATTRIBUTED_PAYMENT' : 'INACTIVE_PLAN';
+      const failureCode = (!hasTrustedAssociation || !resolvedAccountId) ? 'NO_CHECKOUT_ASSOCIATION' : 'INACTIVE_PLAN';
       const paymentRow = await upsertPaymentTransaction(client, {
         provider: normalized.provider,
         providerTxId: normalized.providerTxId,
@@ -574,7 +595,7 @@ export async function verifyAndRecordPayment({
       return {
         verified: false,
         requiresReview: true,
-        code: caseType,
+        code: failureCode,
         error: `Payment requires manual review (${caseType})`,
         payment: paymentRow,
         redemption: null,

@@ -360,7 +360,7 @@ export async function processOutboxEvent(event) {
               return true;
             }
 
-            const providerSubId = payload.data?.subscription_code || payload.data?.flw_ref || `sub-${ref}`;
+            const providerSubId = payload.data?.subscription_code || payload.data?.flw_ref || null;
             const { applyPaymentSuccess } = await import('../domain/billing/service.mjs');
             try {
               await applyPaymentSuccess(client, {
@@ -400,20 +400,8 @@ export async function processOutboxEvent(event) {
           }, `Processing failed/declined payment for account ${accId}: ${reason}`);
           
           if (accId) {
-            const subCode = payload.data?.subscription_code || payload.data?.flw_ref || null;
-            if (explicitAccountId) {
-              await client.query(
-                "UPDATE subscriptions SET status = 'PAST_DUE' WHERE account_id = $1 AND status = 'ACTIVE'",
-                [explicitAccountId]
-              );
-            } else if (subCode) {
-              await client.query(
-                "UPDATE subscriptions SET status = 'PAST_DUE' WHERE account_id = $1 AND provider_subscription_id = $2 AND status = 'ACTIVE'",
-                [accId, subCode]
-              );
-            }
-
-            // Audit log the failed payment attempt
+            // Do not speculatively transition an active subscription to PAST_DUE on an unverified or
+            // checkout-level failed webhook; preserve the financial failure in the audit log only.
             const { logEvent } = await import('../domain/audit/service.mjs');
             const providerName = isFlw ? 'flutterwave' : 'paystack';
             await logEvent(client, {
@@ -430,20 +418,6 @@ export async function processOutboxEvent(event) {
                 channel: payload.data?.channel
               }
             });
-
-            // Broadcast to connected ACP / UI instances
-            try {
-              const { broadcast } = await import('../websocket/server.mjs');
-              broadcast('SUBSCRIPTION_STATUS_CHANGED', {
-                accountId: accId,
-                subscription: {
-                  status: 'PAST_DUE'
-                },
-                timestamp: new Date().toISOString()
-              }, accId);
-            } catch (wsErr) {
-              // Non-critical if websocket is not active
-            }
           }
         }
       } else {

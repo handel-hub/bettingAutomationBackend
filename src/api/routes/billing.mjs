@@ -5,6 +5,8 @@ import {
   getBillingSnapshot,
   cancelSubscription,
   resumeSubscription,
+  previewSubscriptionChange,
+  changeSubscriptionPlan,
   applyPaymentSuccess
 } from '../../domain/billing/service.mjs';
 import { getSubscriptionPlansCatalog } from '../../domain/plans/service.mjs';
@@ -28,27 +30,63 @@ router.get('/', operatorAuth, async (req, res, next) => {
   }
 });
 
-// GET /api/v1/billing/complete - Desktop payment completion landing
-router.get('/complete', (req, res) => {
-  res.type('html').send(`<!DOCTYPE html>
+// GET /api/v1/billing/complete - Desktop payment completion landing (persisted state only, never trusts query status)
+router.get('/complete', async (req, res, next) => {
+  try {
+    const rawRef = String(req.query.reference || req.query.trxref || req.query.tx_ref || '').trim();
+    let title = 'Payment Verification Pending';
+    let message = 'Returning to SportyBet Multiview Workstation. Verification is in progress...';
+    let accent = '#f59e0b';
+
+    if (rawRef) {
+      const pool = getPool();
+      const txRes = await pool.query(
+        `SELECT financial_status, redemption_status
+         FROM payment_transactions
+         WHERE provider_reference = $1
+         ORDER BY created_at DESC LIMIT 1`,
+        [rawRef]
+      );
+      if (txRes.rows.length > 0) {
+        const tx = txRes.rows[0];
+        if (tx.redemption_status === 'REDEEMED') {
+          title = 'Payment Authorized';
+          message = 'Your subscription is active. Returning to SportyBet Multiview Workstation...';
+          accent = '#00d664';
+        } else if (tx.redemption_status === 'REQUIRES_REVIEW') {
+          title = 'Payment Under Review';
+          message = 'Your payment was received and is awaiting manual review before activation.';
+          accent = '#f59e0b';
+        } else if (tx.financial_status === 'FAILED' || tx.financial_status === 'REVERSED') {
+          title = 'Payment Not Completed';
+          message = 'The payment could not be completed.';
+          accent = '#ef4444';
+        }
+      }
+    }
+
+    res.type('html').send(`<!DOCTYPE html>
 <html>
 <head>
   <meta charset="utf-8">
-  <title>Payment Complete</title>
+  <title>${title}</title>
   <style>
     body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #0c0d12; color: #f0f2f5; display: flex; align-items: center; justify-content: center; height: 100vh; margin: 0; text-align: center; }
     .card { background: #161822; border: 1px solid #282c3f; border-radius: 12px; padding: 32px 48px; }
-    h2 { color: #00d664; margin-top: 0; }
+    h2 { color: ${accent}; margin-top: 0; }
     p { color: #8a90a5; font-size: 14px; }
   </style>
 </head>
 <body>
   <div class="card">
-    <h2>Payment Authorized</h2>
-    <p>Returning to SportyBet Multiview Workstation...</p>
+    <h2>${title}</h2>
+    <p>${message}</p>
   </div>
 </body>
 </html>`);
+  } catch (err) {
+    next(err);
+  }
 });
 
 // GET /api/v1/billing/plans - Dynamic Server-Driven Subscription Plans Catalog (CNT-BILL-PLANS-01)
@@ -133,24 +171,45 @@ async function handleVerify(req, res, next) {
       outcome = await verifyAndRecordPayment({
         reference: String(reference).trim(),
         callerAccountId: accountId,
-        requestedPlanId: planId,
-        requestedBillingInterval: billingInterval,
         source: 'verify_endpoint'
       });
     } catch (verifyErr) {
       const status = verifyErr?.status || 400;
+      const safeError = String(verifyErr?.message || 'Payment provider verification failed')
+        .replace(/<[^>]*>/g, ' ')
+        .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [REDACTED]')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 300);
       return res.status(status).json({
         verified: false,
+        ...(verifyErr?.retryable ? { retryable: true } : {}),
         ...(verifyErr?.code ? { code: verifyErr.code } : {}),
-        error: verifyErr?.message || 'Payment provider verification failed'
+        error: safeError || 'Payment provider verification failed'
       });
     }
 
     if (!outcome.verified) {
       const snapshot = await getBillingSnapshot(accountId);
-      const httpStatus = outcome.code === 'LICENSE_REVOKED' ? 403 : 400;
+      let httpStatus = 400;
+      if (outcome.pending || outcome.code === 'PAYMENT_PENDING') {
+        httpStatus = 202;
+      } else if (outcome.code === 'LICENSE_REVOKED') {
+        httpStatus = 403;
+      } else if (outcome.code === 'PAYMENT_AMOUNT_MISMATCH') {
+        httpStatus = 402;
+      } else if (
+        outcome.code === 'DUPLICATE_CHECKOUT_PAYMENT' ||
+        outcome.code === 'PROVIDER_TX_ID_MISMATCH' ||
+        outcome.code === 'NO_CHECKOUT_ASSOCIATION' ||
+        outcome.code === 'CURRENCY_MISMATCH' ||
+        outcome.code === 'INACTIVE_PLAN'
+      ) {
+        httpStatus = 409;
+      }
       return res.status(httpStatus).json({
         verified: false,
+        ...(outcome.pending ? { pending: true } : {}),
         ...(outcome.code ? { code: outcome.code } : {}),
         ...(outcome.requiresReview ? { requiresReview: true } : {}),
         error: outcome.error || 'Payment transaction was not successful or has not been completed',
@@ -197,6 +256,7 @@ async function handleVerify(req, res, next) {
     const responsePayload = {
       verified: true,
       status: 'Authorized',
+      ...(outcome.requiresReview ? { requiresReview: true } : {}),
       snapshot,
       license: signedLicense,
       capabilities: responseCapabilities
@@ -305,33 +365,9 @@ router.get('/payment-methods', (_req, res) => {
 router.get('/subscription/change-preview', operatorAuth, async (req, res, next) => {
   try {
     const rawPlanId = String(req.query.planId || '').trim();
-    if (!rawPlanId) {
-      return res.status(400).json({ error: { code: 'VALIDATION', message: 'planId is required' } });
-    }
-    const [basePlanId, intervalHint] = rawPlanId.split(':');
-    const pool = getPool();
-    const subRes = await pool.query(
-      `SELECT plan_id, billing_interval, current_period_end
-       FROM subscriptions WHERE account_id = $1 ORDER BY updated_at DESC LIMIT 1`,
-      [req.accountId]
-    );
-    const planRes = await pool.query(
-      `SELECT plan_id, monthly_price, annual_price FROM subscription_plans WHERE LOWER(plan_id) = LOWER($1) AND is_active = true`,
-      [basePlanId]
-    );
-    if (planRes.rows.length === 0) {
-      return res.status(404).json({ error: { code: 'NOT_FOUND', message: 'Target plan not found' } });
-    }
-    const target = planRes.rows[0];
-    const targetPrice = intervalHint === 'annual' ? Number(target.annual_price) : Number(target.monthly_price);
-    const current = subRes.rows[0];
-    return res.json({
-      fromPlanId: current?.plan_id || 'none',
-      toPlanId: rawPlanId,
-      prorationAmount: targetPrice,
-      nextCharge: targetPrice,
-      effectiveAt: new Date().toISOString(),
-    });
+    // @ts-ignore
+    const preview = await previewSubscriptionChange(req.accountId, rawPlanId);
+    return res.json(preview);
   } catch (err) {
     return next(err);
   }
@@ -345,31 +381,9 @@ router.post('/subscription/change', operatorAuth, async (req, res, next) => {
       return res.status(400).json({ error: { code: 'VALIDATION', message: 'Idempotency-Key header is required' } });
     }
     const rawPlanId = String(req.body?.plan_id || req.body?.planId || '').trim();
-    if (!rawPlanId) {
-      return res.status(400).json({ error: { code: 'VALIDATION', message: 'plan_id is required' } });
-    }
-    const [basePlanId, intervalHint] = rawPlanId.split(':');
-    const pool = getPool();
-    const updated = await pool.query(
-      `UPDATE subscriptions
-       SET plan_id = $2,
-           billing_interval = COALESCE($3, billing_interval),
-           updated_at = now()
-       WHERE account_id = $1 AND status = 'ACTIVE'
-       RETURNING subscription_id, plan_id, status, current_period_end`,
-      [req.accountId, basePlanId, intervalHint === 'annual' ? 'annual' : intervalHint === 'month' ? 'monthly' : null]
-    );
-    if (updated.rows.length === 0) {
-      return res.status(404).json({ error: { code: 'NOT_FOUND', message: 'No active subscription found' } });
-    }
-    const row = updated.rows[0];
-    return res.json({
-      id: row.subscription_id,
-      planId: row.plan_id,
-      status: row.status.toLowerCase(),
-      currentPeriodEnd: row.current_period_end,
-      cancelAtPeriodEnd: false,
-    });
+    // @ts-ignore
+    const result = await changeSubscriptionPlan(req.accountId, rawPlanId, String(idempotencyKey));
+    return res.json(result);
   } catch (err) {
     return next(err);
   }
