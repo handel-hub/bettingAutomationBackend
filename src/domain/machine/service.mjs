@@ -19,7 +19,7 @@ import {
  * @returns {Promise<any>}
  */
 export async function register(installationId, publicKeyHex, descriptor, selfSignature, authenticatedSessionId = null) {
-  const txResult = await withTransaction('READ COMMITTED', async (client) => {
+  const txResult = await withTransaction('SERIALIZABLE', async (client) => {
     let accountId = null;
     let evictedMachineIds = [];
 
@@ -89,7 +89,59 @@ export async function register(installationId, publicKeyHex, descriptor, selfSig
     // 3. Check for duplicate installationId / publicKeyHex (idempotent registration after signature verification)
     const existing = await findByInstallationAndPublicKey(client, installationId, publicKeyHex);
     if (existing) {
-      return existing;
+      if (existing.status === 'REVOKED' && accountId) {
+        await client.query('SELECT account_id FROM accounts WHERE account_id = $1 FOR UPDATE', [accountId]);
+
+        const licenseRes = await client.query(
+          "SELECT limits FROM licenses WHERE account_id = $1 AND status = 'VALID' AND (expires_at IS NULL OR expires_at > now()) ORDER BY issued_at DESC LIMIT 1",
+          [accountId]
+        );
+        const maxMachines = licenseRes.rows[0]?.limits?.max_machines || 5;
+
+        const seatCheck = await enforceSeatLimitWithDormancyReclamation(
+          client,
+          accountId,
+          maxMachines,
+          existing.machine_id,
+          process.env.DORMANT_MACHINE_THRESHOLD || '1 hour'
+        );
+        if (!seatCheck.allowed) {
+          const err = /** @type {any} */ (new Error(`SEAT_LIMIT_EXCEEDED: Maximum ${maxMachines} active machines allowed`));
+          err.status = 403;
+          err.code = 'SEAT_LIMIT_EXCEEDED';
+          throw err;
+        }
+        if (seatCheck.evictedMachineIds?.length) {
+          evictedMachineIds.push(...seatCheck.evictedMachineIds);
+        }
+
+        const reactRes = await client.query(
+          `UPDATE machines
+           SET account_id = $1,
+               status = 'REGISTERED',
+               revoked_at = NULL,
+               machine_generation = machine_generation + 1,
+               descriptor = $2,
+               last_verified_at = now(),
+               updated_at = now()
+           WHERE machine_id = $3
+           RETURNING *`,
+          [accountId, JSON.stringify(safeDescriptor), existing.machine_id]
+        );
+        await client.query(
+          `INSERT INTO machine_session_states (account_id, machine_id, session_generation, authorization_revision, machine_generation)
+           VALUES ($1, $2, 1, 1, 1)
+           ON CONFLICT (account_id, machine_id)
+           DO UPDATE SET machine_generation = machine_session_states.machine_generation + 1,
+                         session_generation = machine_session_states.session_generation + 1,
+                         updated_at = now()`,
+          [accountId, existing.machine_id]
+        );
+        return { newMachine: reactRes.rows[0], evictedMachineIds };
+      }
+
+      // Without an authenticated operator session, keep existing status as-is (never un-revoke anonymously)
+      return { newMachine: existing, evictedMachineIds: [] };
     }
     
     // 4. Clone detection (same installation_id, different public_key)
@@ -125,6 +177,8 @@ export async function register(installationId, publicKeyHex, descriptor, selfSig
         const err = new Error(`SEAT_LIMIT_EXCEEDED: Maximum ${maxMachines} active machines allowed`);
         // @ts-ignore
         err.status = 403;
+        // @ts-ignore
+        err.code = 'SEAT_LIMIT_EXCEEDED';
         throw err;
       }
       if (seatCheck.evictedMachineIds?.length) {

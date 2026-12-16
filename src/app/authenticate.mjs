@@ -7,12 +7,52 @@ import { getActiveLicenseForAuth, signLicensePayload } from '../domain/licensing
 import { findLatestByAccount } from '../domain/licensing/repository.mjs';
 import { computeCapabilities } from '../domain/authorization/service.mjs';
 import { logEvent } from '../domain/audit/service.mjs';
-import { enforceSeatLimitWithDormancyReclamation } from '../domain/machine/repository.mjs';
+import {
+  enforceSeatLimitWithDormancyReclamation,
+  createSeatRecoveryToken,
+  listMachinesForSeatRecovery,
+  findClones
+} from '../domain/machine/repository.mjs';
+import { getPool } from '../persistence/connection.mjs';
 import { getMachineSessionPolicy, getWebSessionPolicy } from '../config/session-policy.mjs';
 
 
 // Pre-computed fixed Argon2id hash to ensure constant-time verification when account is not found (defeats timing oracles)
 const DUMMY_ARGON2_HASH = '$argon2id$v=19$m=65536,t=3,p=1$PiOvQnUc2ju2CCzdXcmXDQ$acHHRJ5JhSWC4RAucwevZEeSNSP8Op886Y3b44q6gSM';
+
+async function verifyMachineCryptographicProof(machine, machineProof, clientNonce) {
+  if (!machineProof || typeof machineProof !== 'object') {
+    return { valid: false, isClone: false };
+  }
+  const presentedPubHex = machineProof.publicKeyHex ? String(machineProof.publicKeyHex).trim().toLowerCase() : null;
+  if (presentedPubHex && presentedPubHex !== String(machine.public_key_hex).toLowerCase()) {
+    return { valid: false, isClone: true };
+  }
+  const hardwareId = String(machine.descriptor?.hardwareId || machine.installation_id || '').replace(/^inst_/, '');
+  const sig = machineProof.signature || machineProof.selfSignature || null;
+  if (!sig || !machine.public_key_hex) {
+    return { valid: false, isClone: false };
+  }
+  const { verify } = await import('../crypto/ed25519.mjs');
+  const pubBuf = Buffer.from(machine.public_key_hex, 'hex');
+  const candidates = [];
+  if (machineProof.signature && clientNonce) {
+    candidates.push(Buffer.from(`MACHINE_PROOF:${hardwareId}:${clientNonce}`, 'utf8'));
+    candidates.push(Buffer.from(`MACHINE_PROOF:${machine.installation_id}:${clientNonce}`, 'utf8'));
+  }
+  if (machineProof.selfSignature) {
+    candidates.push(Buffer.from(`REGISTRATION:${hardwareId}`, 'utf8'));
+    candidates.push(Buffer.from(String(machine.installation_id), 'utf8'));
+  }
+  for (const msgBuf of candidates) {
+    try {
+      if (verify(pubBuf, msgBuf, sig)) {
+        return { valid: true, isClone: false };
+      }
+    } catch {}
+  }
+  return { valid: false, isClone: false };
+}
 
 /**
  * @param {string} email 
@@ -20,9 +60,10 @@ const DUMMY_ARGON2_HASH = '$argon2id$v=19$m=65536,t=3,p=1$PiOvQnUc2ju2CCzdXcmXDQ
  * @param {string | null} machineId 
  * @param {number} protocolVersion 
  * @param {string} clientNonce 
+ * @param {{ installationId?: string, publicKeyHex?: string, signature?: string, selfSignature?: string } | null} [machineProof]
  * @returns {Promise<any>}
  */
-export async function authenticate(email, password, machineId, protocolVersion, clientNonce) {
+export async function authenticate(email, password, machineId, protocolVersion, clientNonce, machineProof = null) {
   const txResult = await withTransaction('SERIALIZABLE', async (client) => {
     // 1. Lock account and verify credentials
     const account = await getAccountByEmailForUpdate(client, email);
@@ -94,8 +135,8 @@ export async function authenticate(email, password, machineId, protocolVersion, 
       const machineRes = await client.query(
         `SELECT * FROM machines
          WHERE (machine_id::text = $1 OR installation_id = $1 OR descriptor->>'hardwareId' = $1)
-           AND status != 'REVOKED'
          ORDER BY
+           (status = 'REVOKED') ASC,
            CASE
              WHEN machine_id::text = $1 THEN 1
              WHEN installation_id = $1 THEN 2
@@ -111,8 +152,49 @@ export async function authenticate(email, password, machineId, protocolVersion, 
         const machine = machineRes.rows[0];
         actualMachineId = machine.machine_id;
 
-        // If machine was registered during cold-boot without an account, or is being rebound to a new account upon operator sign-in/registration
-        if (!machine.account_id || machine.account_id !== account.account_id) {
+        if (machineProof) {
+          const proofCheck = await verifyMachineCryptographicProof(machine, machineProof, clientNonce);
+          if (proofCheck.isClone) {
+            const err = /** @type {any} */ (new Error('CLONE_SUSPECTED'));
+            err.status = 403;
+            err.code = 'CLONE_SUSPECTED';
+            return { _authFailedError: err };
+          }
+          if (!proofCheck.valid && machine.status === 'REVOKED') {
+            const err = /** @type {any} */ (new Error('MACHINE_REVOKED'));
+            err.status = 403;
+            err.code = 'MACHINE_REVOKED';
+            return { _authFailedError: err };
+          }
+        }
+
+        if (machine.status === 'REVOKED') {
+          if (!machineProof) {
+            await logEvent(client, {
+              accountId: account.account_id,
+              machineId: actualMachineId,
+              eventType: 'LOGIN_FAILURE',
+              severity: 'MEDIUM',
+              actorType: 'SYSTEM',
+              result: 'DENIED',
+              reason: 'deactivated_machine_requires_reactivation'
+            });
+            const err = /** @type {any} */ (new Error('MACHINE_REVOKED: Workstation was deactivated and requires cryptographic reactivation'));
+            err.status = 403;
+            err.code = 'MACHINE_REVOKED';
+            return { _authFailedError: err };
+          }
+          const clones = await findClones(client, machine.installation_id, machine.public_key_hex);
+          if (clones.length > 0 && machineProof.publicKeyHex && machineProof.publicKeyHex !== machine.public_key_hex) {
+            const err = /** @type {any} */ (new Error('CLONE_SUSPECTED'));
+            err.status = 403;
+            err.code = 'CLONE_SUSPECTED';
+            return { _authFailedError: err };
+          }
+        }
+
+        // Bind unassociated/rebound machine OR legitimately reactivate previously deactivated seat
+        if (machine.status === 'REVOKED' || !machine.account_id || machine.account_id !== account.account_id) {
           // If machine was previously associated with another account, revoke any active sessions on it
           if (machine.account_id && machine.account_id !== account.account_id) {
             await client.query(
@@ -141,26 +223,45 @@ export async function authenticate(email, password, machineId, protocolVersion, 
             process.env.DORMANT_MACHINE_THRESHOLD || '1 hour'
           );
           if (!seatCheck.allowed) {
-            const err = new Error(`SEAT_LIMIT_EXCEEDED: Maximum ${maxMachines} active machines allowed`);
-            // @ts-ignore
-            err.status = 403;
-            // @ts-ignore
-            err.code = 'SEAT_LIMIT_EXCEEDED';
-            throw err;
+            return {
+              _seatLimitExceeded: {
+                accountId: account.account_id,
+                maxMachines,
+                requestingMachineId: actualMachineId
+              }
+            };
           }
           if (seatCheck.evictedMachineIds?.length) {
             evictedMachineIds.push(...seatCheck.evictedMachineIds);
           }
 
           await client.query(
-            "UPDATE machines SET account_id = $1, status = 'REGISTERED', updated_at = now() WHERE machine_id = $2",
+            `UPDATE machines
+             SET account_id = $1,
+                 status = 'REGISTERED',
+                 revoked_at = NULL,
+                 machine_generation = CASE WHEN status = 'REVOKED' THEN machine_generation + 1 ELSE machine_generation END,
+                 last_verified_at = now(),
+                 updated_at = now()
+             WHERE machine_id = $2`,
             [account.account_id, actualMachineId]
           );
           await client.query(`
             INSERT INTO machine_session_states (account_id, machine_id, session_generation, authorization_revision, machine_generation)
             VALUES ($1, $2, 1, 1, 1)
-            ON CONFLICT (account_id, machine_id) DO UPDATE SET session_generation = machine_session_states.session_generation + 1
-          `, [account.account_id, actualMachineId]);
+            ON CONFLICT (account_id, machine_id) DO UPDATE SET
+              session_generation = machine_session_states.session_generation + 1,
+              machine_generation = CASE
+                WHEN $3 = 'REVOKED' THEN machine_session_states.machine_generation + 1
+                ELSE machine_session_states.machine_generation
+              END,
+              updated_at = now()
+          `, [account.account_id, actualMachineId, machine.status]);
+        } else {
+          await client.query(
+            'UPDATE machines SET last_verified_at = now(), updated_at = now() WHERE machine_id = $1',
+            [actualMachineId]
+          );
         }
 
         // 3. Advance generation exactly once (locks machine_session_states before sessions to prevent deadlock)
@@ -297,6 +398,37 @@ export async function authenticate(email, password, machineId, protocolVersion, 
       _evictedMachineIds: evictedMachineIds
     };
   });
+
+  if (txResult && txResult._seatLimitExceeded) {
+    const { accountId, maxMachines, requestingMachineId } = txResult._seatLimitExceeded;
+    const pool = getPool();
+    let recovery = null;
+    let machines = [];
+    try {
+      recovery = await createSeatRecoveryToken(pool, { accountId, requestingMachineId });
+      machines = await listMachinesForSeatRecovery(pool, accountId, requestingMachineId);
+      await logEvent(pool, {
+        accountId,
+        machineId: requestingMachineId || undefined,
+        eventType: 'LOGIN_FAILURE',
+        severity: 'MEDIUM',
+        actorType: 'USER',
+        result: 'DENIED',
+        reason: `seat_limit_exceeded: max ${maxMachines} active machines`
+      });
+    } catch {}
+
+    const err = /** @type {any} */ (new Error(`SEAT_LIMIT_EXCEEDED: Maximum ${maxMachines} active machines allowed`));
+    err.status = 403;
+    err.code = 'SEAT_LIMIT_EXCEEDED';
+    err.maxMachines = maxMachines;
+    err.machines = machines;
+    if (recovery) {
+      err.recoveryToken = recovery.token;
+      err.recoveryExpiresAt = recovery.expiresAt.toISOString();
+    }
+    throw err;
+  }
 
   if (txResult && txResult._authFailedError) {
     throw txResult._authFailedError;

@@ -301,7 +301,7 @@ test('Final E2E Remediation: Checkout verify ordering, expired resume guard & se
       assert.strictEqual(resumed.status, 'Active');
     });
 
-    await t.test('3. Machine seat policy reclaims dormant/logged-out seats first, protects current machine & deterministically evicts oldest active seat', async () => {
+    await t.test('3. Machine seat policy reclaims dormant/logged-out seats first and rejects 3rd active machine with SEAT_LIMIT_EXCEEDED instead of FIFO eviction', async () => {
       const seatUser = await createVerifiedUser('seats');
       // Grant starter license (max_machines = 2)
       await pool.query(
@@ -339,20 +339,23 @@ test('Final E2E Remediation: Checkout verify ordering, expired resume guard & se
       assert.strictEqual(m2Row.status, 'REVOKED', 'Logged-out m2 must be reclaimed before active m1');
       assert.strictEqual(m1Row.status, 'REGISTERED', 'Active m1 must be preserved when dormant seat exists');
 
-      // Now m1 and m3 are both active at capacity (max=2). Signing in on m4 evicts oldest active seat (m1) deterministically and protects m4
+      // Now m1 and m3 are both active at capacity (max=2). Signing in on m4 must reject SEAT_LIMIT_EXCEEDED without evicting m1 or m3
       const m4 = await regMachine('g4');
-      await authenticate(seatUser.email, seatUser.password, m4, 2, 'n4');
+      await assert.rejects(
+        () => authenticate(seatUser.email, seatUser.password, m4, 2, 'n4'),
+        (err) => err?.code === 'SEAT_LIMIT_EXCEEDED' && err?.status === 403 && typeof err?.recoveryToken === 'string'
+      );
 
       const m1Post = (await pool.query('SELECT status FROM machines WHERE machine_id = $1', [m1])).rows[0];
       const m3Post = (await pool.query('SELECT status FROM machines WHERE machine_id = $1', [m3])).rows[0];
-      const m4Post = (await pool.query('SELECT status FROM machines WHERE machine_id = $1', [m4])).rows[0];
-      assert.strictEqual(m1Post.status, 'REVOKED', 'Oldest active m1 must be evicted via FIFO when all seats active');
-      assert.strictEqual(m3Post.status, 'REGISTERED');
-      assert.strictEqual(m4Post.status, 'REGISTERED', 'Current logging-in machine must stay protected');
+      const m4Post = (await pool.query('SELECT status, account_id FROM machines WHERE machine_id = $1', [m4])).rows[0];
+      assert.strictEqual(m1Post.status, 'REGISTERED', 'Active m1 must NOT be silently evicted');
+      assert.strictEqual(m3Post.status, 'REGISTERED', 'Active m3 must stay registered');
+      assert.strictEqual(m4Post.account_id, null, 'Rejected m4 must remain unbound');
 
-      // Evicted m1 session token must immediately fail protected HTTP endpoint with 401
-      const meEvicted = await fetch(`${apiBase}/me`, { headers: { Authorization: `Bearer ${auth1.sessionId}` } });
-      assert.strictEqual(meEvicted.status, 401);
+      // Existing active m1 session token must remain valid
+      const meActive = await fetch(`${apiBase}/me`, { headers: { Authorization: `Bearer ${auth1.sessionId}` } });
+      assert.strictEqual(meActive.status, 200);
     });
   } finally {
     if (httpServer) await new Promise((r) => httpServer.close(r));

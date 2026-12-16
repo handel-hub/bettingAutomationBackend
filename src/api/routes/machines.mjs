@@ -1,12 +1,62 @@
 // @ts-check
 import { Router } from 'express';
 import { register } from '../../domain/machine/service.mjs';
-import { listMachinesByAccount, revokeMachine } from '../../domain/machine/repository.mjs';
+import {
+  listMachinesByAccount,
+  revokeMachine,
+  validateSeatRecoveryToken,
+  listMachinesForSeatRecovery,
+  consumeAndRevokeSeatRecoveryTarget
+} from '../../domain/machine/repository.mjs';
 import { operatorAuth } from '../middleware/operator-auth.mjs';
 import { ipRateLimiter } from '../middleware/rate-limiter.mjs';
 import { buildEnvelope } from '../../protocol/envelope.mjs';
 
 const router = Router();
+
+function extractSeatRecoveryToken(req) {
+  const headerToken = req.headers['x-seat-recovery-token'];
+  if (typeof headerToken === 'string' && headerToken.trim()) {
+    return headerToken.trim();
+  }
+  const authHeader = req.headers['authorization'];
+  if (typeof authHeader === 'string' && authHeader.startsWith('SeatRecovery ')) {
+    return authHeader.slice('SeatRecovery '.length).trim();
+  }
+  return null;
+}
+
+// GET /api/v1/machines/seat-recovery - List sanitized devices using scoped short-lived recovery token
+router.get('/seat-recovery', ipRateLimiter, async (req, res, next) => {
+  try {
+    const recoveryToken = extractSeatRecoveryToken(req);
+    const tokenRecord = await validateSeatRecoveryToken(recoveryToken);
+    const machines = await listMachinesForSeatRecovery(
+      null,
+      tokenRecord.account_id,
+      tokenRecord.requesting_machine_id || null
+    );
+    res.json({
+      machines,
+      expiresAt: tokenRecord.expires_at
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// POST /api/v1/machines/seat-recovery/deactivate - Single-use deactivation using scoped recovery token
+router.post('/seat-recovery/deactivate', ipRateLimiter, async (req, res, next) => {
+  try {
+    const recoveryToken = extractSeatRecoveryToken(req);
+    const payload = (req.body && req.body.payload && typeof req.body.payload === 'object') ? req.body.payload : req.body;
+    const machineId = payload?.machineId;
+    const result = await consumeAndRevokeSeatRecoveryTarget(recoveryToken, machineId);
+    res.json(result);
+  } catch (err) {
+    next(err);
+  }
+});
 
 // GET /api/v1/machines - List registered machines for authenticated operator
 router.get('/', operatorAuth, async (req, res, next) => {

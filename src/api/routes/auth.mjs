@@ -11,7 +11,7 @@ const router = Router();
 router.post('/init', ipRateLimiter, authAccountRateLimiter, async (req, res, next) => {
   try {
     const payload = (req.body && req.body.payload && typeof req.body.payload === 'object') ? req.body.payload : req.body;
-    const { email, password, machineId, protocolVersion, clientNonce } = payload;
+    const { email, password, machineId, protocolVersion, clientNonce, machineProof } = payload;
     
     if (!email || !password) {
       const err = /** @type {any} */ (new Error('Missing credentials'));
@@ -25,7 +25,8 @@ router.post('/init', ipRateLimiter, authAccountRateLimiter, async (req, res, nex
       password,
       machineId || null,
       protocolVersion || 2,
-      clientNonce || 'dummy'
+      clientNonce || 'dummy',
+      machineProof || null
     );
     
     const responsePayload = {

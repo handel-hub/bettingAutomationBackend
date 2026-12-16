@@ -150,6 +150,46 @@ const ERROR_TAXONOMY = {
     retryable: false,
     message: 'Step-up challenge required for this operation'
   },
+  SEAT_LIMIT_EXCEEDED: {
+    status: 403,
+    code: 'SEAT_LIMIT_EXCEEDED',
+    legacyCode: 'SEAT_LIMIT_EXCEEDED',
+    category: 'AUTHORIZATION',
+    retryable: false,
+    message: 'Maximum registered workstations reached for this account'
+  },
+  CURRENT_MACHINE_PROTECTED: {
+    status: 403,
+    code: 'CURRENT_MACHINE_PROTECTED',
+    legacyCode: 'CURRENT_MACHINE_PROTECTED',
+    category: 'AUTHORIZATION',
+    retryable: false,
+    message: 'Cannot deactivate the current workstation from seat recovery'
+  },
+  SEAT_RECOVERY_TOKEN_INVALID: {
+    status: 401,
+    code: 'SEAT_RECOVERY_TOKEN_INVALID',
+    legacyCode: 'SEAT_RECOVERY_TOKEN_INVALID',
+    category: 'AUTHENTICATION',
+    retryable: false,
+    message: 'Invalid or missing seat recovery token'
+  },
+  SEAT_RECOVERY_TOKEN_EXPIRED: {
+    status: 401,
+    code: 'SEAT_RECOVERY_TOKEN_EXPIRED',
+    legacyCode: 'SEAT_RECOVERY_TOKEN_EXPIRED',
+    category: 'AUTHENTICATION',
+    retryable: false,
+    message: 'Seat recovery token has expired'
+  },
+  SEAT_RECOVERY_TOKEN_CONSUMED: {
+    status: 401,
+    code: 'SEAT_RECOVERY_TOKEN_CONSUMED',
+    legacyCode: 'SEAT_RECOVERY_TOKEN_CONSUMED',
+    category: 'AUTHENTICATION',
+    retryable: false,
+    message: 'Seat recovery token has already been used'
+  },
 
   // Validation & Conflict
   INVALID_FORMAT: {
@@ -320,13 +360,23 @@ export async function errorHandler(err, req, res, next) {
     requestId: traceId
   };
 
+  const seatRecoveryExtras = (code === 'SEAT_LIMIT_EXCEEDED' && err && typeof err === 'object')
+    ? {
+        ...(err.recoveryToken ? { recoveryToken: err.recoveryToken } : {}),
+        ...(err.recoveryExpiresAt ? { recoveryExpiresAt: err.recoveryExpiresAt } : {}),
+        ...(Array.isArray(err.machines) ? { machines: err.machines } : {}),
+        ...(Number.isFinite(Number(err.maxMachines)) ? { maxMachines: Number(err.maxMachines) } : {})
+      }
+    : {};
+
   // If request was a signed Protocol Envelope, return signed envelope with error
   if (req.envelope || (req.body && req.body.version === 2)) {
     try {
-      const signedError = await buildEnvelope({ error: errorObj }, 0);
+      const signedError = await buildEnvelope({ error: errorObj, ...seatRecoveryExtras }, 0);
       return res.json({
         ...signedError,
-        error: errorObj
+        error: errorObj,
+        ...seatRecoveryExtras
       });
     } catch (signErr) {
       errLogger.error({ event: 'error_sign_failed', signErr, traceId }, 'Failed to sign error response (KMS down?)');
@@ -345,6 +395,7 @@ export async function errorHandler(err, req, res, next) {
 
   // Otherwise return standard JSON error
   return res.json({
-    error: errorObj
+    error: errorObj,
+    ...seatRecoveryExtras
   });
 }

@@ -1,5 +1,8 @@
 // @ts-check
+import crypto from 'crypto';
 import { getPool } from '../../persistence/connection.mjs';
+import { withTransaction } from '../../persistence/transaction.mjs';
+import { sha256 } from '../../crypto/hashing.mjs';
 
 /**
  * Find machine by ID
@@ -158,12 +161,13 @@ async function revokeMachinesBatch(runner, machineIds) {
 }
 
 /**
- * Enforces account seat limits with dormancy reclamation followed by silent FIFO eviction.
+ * Enforces account seat limits with dormancy-only reclamation (no silent FIFO eviction of active devices).
  * If the account is at or above capacity:
- * 1. Reclaims eligible inactive/dormant/logged-out machines first.
- * 2. If still at capacity, silently evicts the oldest active seat(s) in FIFO order
- *    (by last_verified_at / updated_at / created_at ASC) so new logins never hit a dead-end.
- * 
+ * 1. Reclaims eligible inactive/dormant/logged-out machines ONLY if doing so frees enough capacity
+ *    to admit the new workstation cleanly.
+ * 2. Never silently evicts active machines with unexpired sessions/authorizations or recent activity.
+ * 3. Returns allowed=false when no eligible dormant seats can satisfy maxMachines.
+ *
  * @param {import('pg').PoolClient | import('pg').Pool} client
  * @param {string} accountId
  * @param {number} maxMachines
@@ -181,8 +185,12 @@ export async function enforceSeatLimitWithDormancyReclamation(
   const runner = client || getPool();
 
   const countRes = await runner.query(
-    "SELECT count(*)::int as count FROM machines WHERE account_id = $1 AND status != 'REVOKED'",
-    [accountId]
+    `SELECT count(*)::int as count
+     FROM machines
+     WHERE account_id = $1
+       AND status != 'REVOKED'
+       AND ($2::uuid IS NULL OR machine_id != $2)`,
+    [accountId, excludeMachineId]
   );
   let activeCount = Number(countRes.rows[0]?.count || 0);
 
@@ -192,7 +200,7 @@ export async function enforceSeatLimitWithDormancyReclamation(
 
   const excess = activeCount - maxMachines + 1;
 
-  // 1. Prefer reclaiming dormant / logged-out machines first
+  // Reclaim ONLY eligible dormant or explicitly logged-out seats (never active seats)
   const dormantRes = await runner.query(`
     SELECT m.machine_id
     FROM machines m
@@ -226,30 +234,17 @@ export async function enforceSeatLimitWithDormancyReclamation(
   `, [accountId, excludeMachineId, dormancyInterval, excess]);
 
   const machinesToRevoke = dormantRes.rows.map(r => r.machine_id);
-  const remainingNeeded = excess - machinesToRevoke.length;
-
-  // 2. Silent FIFO eviction of oldest active seat(s) if still at capacity
-  if (remainingNeeded > 0) {
-    const fifoRes = await runner.query(`
-      SELECT m.machine_id
-      FROM machines m
-      WHERE m.account_id = $1
-        AND m.status != 'REVOKED'
-        AND ($2::uuid IS NULL OR m.machine_id != $2)
-        AND NOT (m.machine_id = ANY($3::uuid[]))
-      ORDER BY COALESCE(m.last_verified_at, m.updated_at, m.created_at) ASC, m.machine_id ASC
-      LIMIT $4
-    `, [accountId, excludeMachineId, machinesToRevoke, remainingNeeded]);
-
-    for (const row of fifoRes.rows) {
-      machinesToRevoke.push(row.machine_id);
-    }
+  if (machinesToRevoke.length < excess) {
+    return {
+      allowed: false,
+      activeCount,
+      reclaimedCount: 0,
+      evictedMachineIds: []
+    };
   }
 
-  if (machinesToRevoke.length > 0) {
-    await revokeMachinesBatch(runner, machinesToRevoke);
-    activeCount -= machinesToRevoke.length;
-  }
+  await revokeMachinesBatch(runner, machinesToRevoke);
+  activeCount -= machinesToRevoke.length;
 
   return {
     allowed: activeCount < maxMachines,
@@ -343,5 +338,282 @@ export async function revokeMachine(client, machineId, accountId = null) {
   } catch {
     // Non-fatal if WebSocket server not running
   }
+}
+
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function sanitizeDescriptorForRecovery(descriptor) {
+  if (!descriptor || typeof descriptor !== 'object') return {};
+  const safe = {};
+  if (typeof descriptor.hostname === 'string') safe.hostname = descriptor.hostname;
+  if (typeof descriptor.deviceName === 'string') safe.deviceName = descriptor.deviceName;
+  if (typeof descriptor.platform === 'string') safe.platform = descriptor.platform;
+  if (typeof descriptor.arch === 'string') safe.arch = descriptor.arch;
+  return safe;
+}
+
+/**
+ * List minimal sanitized machine metadata for seat recovery.
+ * @param {import('pg').PoolClient | import('pg').Pool | null} client
+ * @param {string} accountId
+ * @param {string | null} [requestingMachineId]
+ */
+export async function listMachinesForSeatRecovery(client, accountId, requestingMachineId = null) {
+  const runner = client || getPool();
+  const res = await runner.query(`
+    SELECT m.machine_id, m.installation_id, m.status, m.descriptor, m.created_at, m.updated_at, m.last_verified_at,
+           EXISTS(
+             SELECT 1 FROM sessions s
+             WHERE s.machine_id = m.machine_id
+               AND s.status = 'AUTHENTICATED'
+               AND s.expires_at > now()
+           ) AS has_active_session
+    FROM machines m
+    WHERE m.account_id = $1 AND m.status != 'REVOKED'
+    ORDER BY m.created_at DESC
+  `, [accountId]);
+
+  return res.rows.map((row) => ({
+    machine_id: row.machine_id,
+    installation_id: row.installation_id,
+    status: row.status,
+    descriptor: sanitizeDescriptorForRecovery(row.descriptor),
+    created_at: row.created_at,
+    updated_at: row.updated_at,
+    last_verified_at: row.last_verified_at,
+    has_active_session: Boolean(row.has_active_session),
+    isCurrent: Boolean(
+      requestingMachineId &&
+      (row.machine_id === requestingMachineId || row.installation_id === requestingMachineId)
+    )
+  }));
+}
+
+/**
+ * Issues a short-lived, single-use, account-bound token strictly scoped to seat recovery.
+ * @param {import('pg').PoolClient | import('pg').Pool | null} client
+ * @param {{ accountId: string, requestingMachineId?: string | null, ttlSeconds?: number }} params
+ */
+export async function createSeatRecoveryToken(client, { accountId, requestingMachineId = null, ttlSeconds = 600 }) {
+  const runner = client || getPool();
+  const safeTtl = Math.max(60, Math.min(900, Math.floor(Number(ttlSeconds) || 600)));
+  const rawToken = `sr_${crypto.randomBytes(32).toString('base64url')}`;
+  const tokenHash = sha256(rawToken);
+  const expiresAt = new Date(Date.now() + safeTtl * 1000);
+
+  await runner.query(
+    `UPDATE seat_recovery_tokens
+     SET revoked_at = now()
+     WHERE account_id = $1
+       AND consumed_at IS NULL
+       AND revoked_at IS NULL
+       AND ($2::uuid IS NULL OR requesting_machine_id = $2)`,
+    [accountId, requestingMachineId || null]
+  );
+
+  await runner.query(
+    `INSERT INTO seat_recovery_tokens (token_hash, account_id, requesting_machine_id, scope, expires_at)
+     VALUES ($1, $2, $3, 'SEAT_RECOVERY', $4)`,
+    [tokenHash, accountId, requestingMachineId || null, expiresAt]
+  );
+
+  return { token: rawToken, expiresAt };
+}
+
+/**
+ * Validates an unconsumed seat recovery token without marking it consumed (for machine listing).
+ * @param {string} rawToken
+ */
+export async function validateSeatRecoveryToken(rawToken) {
+  if (!rawToken || typeof rawToken !== 'string' || !rawToken.startsWith('sr_')) {
+    const err = /** @type {any} */ (new Error('Invalid or missing seat recovery token'));
+    err.status = 401;
+    err.code = 'SEAT_RECOVERY_TOKEN_INVALID';
+    throw err;
+  }
+
+  const tokenHash = sha256(rawToken.trim());
+  const pool = getPool();
+  const res = await pool.query(
+    `SELECT t.token_id, t.account_id, t.requesting_machine_id, t.scope, t.expires_at, t.consumed_at, t.revoked_at,
+            a.status AS account_status
+     FROM seat_recovery_tokens t
+     JOIN accounts a ON a.account_id = t.account_id
+     WHERE t.token_hash = $1
+     LIMIT 1`,
+    [tokenHash]
+  );
+
+  if (res.rows.length === 0) {
+    const err = /** @type {any} */ (new Error('Seat recovery token not found'));
+    err.status = 401;
+    err.code = 'SEAT_RECOVERY_TOKEN_INVALID';
+    throw err;
+  }
+
+  const row = res.rows[0];
+  if (row.revoked_at) {
+    const err = /** @type {any} */ (new Error('Seat recovery token has been revoked'));
+    err.status = 401;
+    err.code = 'SEAT_RECOVERY_TOKEN_REVOKED';
+    throw err;
+  }
+  if (row.consumed_at) {
+    const err = /** @type {any} */ (new Error('Seat recovery token has already been used'));
+    err.status = 401;
+    err.code = 'SEAT_RECOVERY_TOKEN_CONSUMED';
+    throw err;
+  }
+  if (!row.expires_at || new Date(row.expires_at) <= new Date()) {
+    const err = /** @type {any} */ (new Error('Seat recovery token has expired'));
+    err.status = 401;
+    err.code = 'SEAT_RECOVERY_TOKEN_EXPIRED';
+    throw err;
+  }
+  if (row.account_status !== 'ACTIVE' || row.scope !== 'SEAT_RECOVERY') {
+    const err = /** @type {any} */ (new Error('Seat recovery token is not authorized'));
+    err.status = 403;
+    err.code = 'UNAUTHORIZED';
+    throw err;
+  }
+
+  return row;
+}
+
+/**
+ * Atomically validates and consumes a single-use seat recovery token to deactivate one
+ * non-current workstation belonging to the same account.
+ * @param {string} rawToken
+ * @param {string} targetMachineId
+ */
+export async function consumeAndRevokeSeatRecoveryTarget(rawToken, targetMachineId) {
+  if (!rawToken || typeof rawToken !== 'string' || !rawToken.startsWith('sr_')) {
+    const err = /** @type {any} */ (new Error('Invalid or missing seat recovery token'));
+    err.status = 401;
+    err.code = 'SEAT_RECOVERY_TOKEN_INVALID';
+    throw err;
+  }
+  const cleanTarget = String(targetMachineId || '').trim();
+  if (!cleanTarget || cleanTarget.length > 255) {
+    const err = /** @type {any} */ (new Error('A valid target machine identifier is required'));
+    err.status = 400;
+    err.code = 'INVALID_MACHINE_ID';
+    throw err;
+  }
+
+  const tokenHash = sha256(rawToken.trim());
+  const txOutcome = await withTransaction('SERIALIZABLE', async (client) => {
+    const res = await client.query(
+      `SELECT t.token_id, t.account_id, t.requesting_machine_id, t.scope, t.expires_at, t.consumed_at, t.revoked_at,
+              a.status AS account_status
+       FROM seat_recovery_tokens t
+       JOIN accounts a ON a.account_id = t.account_id
+       WHERE t.token_hash = $1
+       FOR UPDATE OF t`,
+      [tokenHash]
+    );
+
+    if (res.rows.length === 0) {
+      const err = /** @type {any} */ (new Error('Seat recovery token not found'));
+      err.status = 401;
+      err.code = 'SEAT_RECOVERY_TOKEN_INVALID';
+      throw err;
+    }
+
+    const tok = res.rows[0];
+    if (tok.revoked_at) {
+      const err = /** @type {any} */ (new Error('Seat recovery token has been revoked'));
+      err.status = 401;
+      err.code = 'SEAT_RECOVERY_TOKEN_REVOKED';
+      throw err;
+    }
+    if (tok.consumed_at) {
+      const err = /** @type {any} */ (new Error('Seat recovery token has already been used'));
+      err.status = 401;
+      err.code = 'SEAT_RECOVERY_TOKEN_CONSUMED';
+      throw err;
+    }
+    if (!tok.expires_at || new Date(tok.expires_at) <= new Date()) {
+      const err = /** @type {any} */ (new Error('Seat recovery token has expired'));
+      err.status = 401;
+      err.code = 'SEAT_RECOVERY_TOKEN_EXPIRED';
+      throw err;
+    }
+    if (tok.account_status !== 'ACTIVE' || tok.scope !== 'SEAT_RECOVERY') {
+      const err = /** @type {any} */ (new Error('Seat recovery token is not authorized'));
+      err.status = 403;
+      err.code = 'UNAUTHORIZED';
+      throw err;
+    }
+
+    if (tok.requesting_machine_id) {
+      const reqMachRes = await client.query(
+        `SELECT machine_id, installation_id
+         FROM machines
+         WHERE machine_id = $1
+         LIMIT 1`,
+        [tok.requesting_machine_id]
+      );
+      const reqMach = reqMachRes.rows[0];
+      if (
+        tok.requesting_machine_id === cleanTarget ||
+        (reqMach && (reqMach.machine_id === cleanTarget || reqMach.installation_id === cleanTarget))
+      ) {
+        const err = /** @type {any} */ (new Error('Cannot deactivate the current workstation from seat recovery'));
+        err.status = 403;
+        err.code = 'CURRENT_MACHINE_PROTECTED';
+        throw err;
+      }
+    }
+
+    const machRes = await client.query(
+      `SELECT machine_id, installation_id, account_id, status
+       FROM machines
+       WHERE account_id = $1
+         AND (machine_id::text = $2 OR installation_id = $2)
+       LIMIT 1
+       FOR UPDATE`,
+      [tok.account_id, cleanTarget]
+    );
+
+    if (machRes.rows.length === 0) {
+      const err = /** @type {any} */ (new Error('Target workstation was not found on this account'));
+      err.status = 404;
+      err.code = 'MACHINE_NOT_FOUND';
+      throw err;
+    }
+
+    const target = machRes.rows[0];
+
+    if (target.status === 'REVOKED') {
+      const err = /** @type {any} */ (new Error('Workstation is already deactivated'));
+      err.status = 409;
+      err.code = 'MACHINE_ALREADY_DEACTIVATED';
+      throw err;
+    }
+
+    await client.query(
+      `UPDATE seat_recovery_tokens SET consumed_at = now() WHERE token_id = $1`,
+      [tok.token_id]
+    );
+
+    await revokeMachine(client, target.machine_id, tok.account_id);
+
+    return {
+      machineId: target.machine_id,
+      accountId: tok.account_id
+    };
+  });
+
+  try {
+    const { closeWebSocketsForTarget } = await import('../../websocket/server.mjs');
+    closeWebSocketsForTarget({ machineId: txOutcome.machineId });
+  } catch {}
+
+  return {
+    success: true,
+    machineId: txOutcome.machineId,
+    status: 'REVOKED'
+  };
 }
 
