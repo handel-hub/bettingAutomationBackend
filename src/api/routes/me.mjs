@@ -1,7 +1,11 @@
 import express from 'express';
 import { operatorAuth } from '../middleware/operator-auth.mjs';
+import { ipRateLimiter, authAccountRateLimiter } from '../middleware/rate-limiter.mjs';
 import { getPool } from '../../persistence/connection.mjs';
-import { processSettingsIntent as applySettingsIntent } from '../../domain/settings/service.mjs';
+import {
+  processSettingsIntent as applySettingsIntent,
+  cancelPendingAccountDeletion,
+} from '../../domain/settings/service.mjs';
 
 const router = express.Router();
 
@@ -217,7 +221,11 @@ router.delete('/', operatorAuth, async (req, res, next) => {
           : 'Invalid account deletion request'
       );
     }
-    return res.status(200).json({ deleted: true, deletionScheduledAt: result.data?.deletionScheduledAt });
+    return res.status(200).json({
+      deleted: true,
+      accountStatus: 'PENDING_DELETION',
+      deletionScheduledAt: result.data?.deletionScheduledAt || null,
+    });
   } catch (err) {
     if (err && typeof err === 'object' && err.code === 'CONFLICT') {
       return res.status(err.status || err.statusCode || 409).json({
@@ -227,6 +235,26 @@ router.delete('/', operatorAuth, async (req, res, next) => {
         },
       });
     }
+    return next(err);
+  }
+});
+
+router.post('/cancel-deletion', ipRateLimiter, authAccountRateLimiter, async (req, res, next) => {
+  try {
+    const email = typeof req.body?.email === 'string' ? req.body.email.trim() : '';
+    const rawPassword = req.body?.password ?? req.body?.currentPassword;
+    const password = typeof rawPassword === 'string' ? rawPassword : '';
+    if (!email || !password) {
+      return res.status(400).json({
+        error: {
+          code: 'VALIDATION',
+          message: 'Email and current password are required to cancel account deletion',
+        },
+      });
+    }
+    const result = await cancelPendingAccountDeletion(email, password);
+    return res.status(200).json(result);
+  } catch (err) {
     return next(err);
   }
 });

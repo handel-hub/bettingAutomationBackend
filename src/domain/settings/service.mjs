@@ -1,7 +1,11 @@
 // @ts-check
 import { getPool } from '../../persistence/connection.mjs';
+import { withTransaction } from '../../persistence/transaction.mjs';
 import { verifyPassword, hashPassword } from '../../crypto/hashing.mjs';
+import { logEvent } from '../audit/service.mjs';
 import crypto from 'crypto';
+
+const DUMMY_ARGON2_HASH = '$argon2id$v=19$m=65536,t=3,p=4$c29tZXNhbHQxMjM0NTY3OA$0K8qN3aD4Z2q6B7G8J9K0L1M2N3O4P5Q6R7S8T9U0V1';
 
 /**
  * Fetch SettingsSnapshot for an operator.
@@ -398,24 +402,52 @@ export async function processSettingsIntent(accountId, intent, context = {}) {
       }
 
       const deletionDate = new Date(Date.now() + 14 * 86400000).toISOString();
-      await pool.query(`
-        UPDATE operator_settings
-        SET account_status = 'PENDING_DELETION',
-            deletion_scheduled_at = $1,
-            updated_at = now()
-        WHERE account_id = $2
-      `, [deletionDate, accountId]);
+      await withTransaction('READ COMMITTED', async (tx) => {
+        await tx.query(`
+          UPDATE accounts
+          SET status = 'PENDING_DELETION',
+              updated_at = now()
+          WHERE account_id = $1
+        `, [accountId]);
 
-      await pool.query(`
-        UPDATE sessions
-        SET status = 'REVOKED'
-        WHERE account_id = $1
-          AND status = 'AUTHENTICATED'
-      `, [accountId]);
+        await tx.query(`
+          UPDATE operator_settings
+          SET account_status = 'PENDING_DELETION',
+              deletion_scheduled_at = $1,
+              updated_at = now()
+          WHERE account_id = $2
+        `, [deletionDate, accountId]);
+
+        await tx.query(`
+          UPDATE authorizations
+          SET status = 'REVOKED', updated_at = now()
+          WHERE session_id IN (SELECT session_id FROM sessions WHERE account_id = $1)
+            AND status = 'VALID'
+        `, [accountId]);
+
+        await tx.query(`
+          UPDATE sessions
+          SET status = 'REVOKED'
+          WHERE account_id = $1
+            AND status IN ('AUTHENTICATED', 'PARTIAL')
+        `, [accountId]);
+
+        await logEvent(tx, {
+          accountId,
+          ...(currentSessionId ? { sessionId: currentSessionId } : {}),
+          eventType: 'ACCOUNT_DELETION_SCHEDULED',
+          severity: 'MEDIUM',
+          actorType: 'USER',
+          actorId: accountId,
+          result: 'SUCCESS',
+          reason: 'user_requested_deletion',
+          metadata: { deletionScheduledAt: deletionDate }
+        });
+      });
 
       try {
         const { closeWebSocketsForTarget } = await import('../../websocket/server.mjs');
-        closeWebSocketsForTarget({ accountId, excludeSessionId: currentSessionId });
+        closeWebSocketsForTarget({ accountId });
       } catch {
         // ignore
       }
@@ -425,24 +457,46 @@ export async function processSettingsIntent(accountId, intent, context = {}) {
         status: 'ACCEPTED',
         section: 'SECURITY',
         message: 'Account scheduled for permanent deletion in 14 days',
-        data: { deletionScheduledAt: deletionDate }
+        data: { accountStatus: 'PENDING_DELETION', deletionScheduledAt: deletionDate }
       };
     }
 
     case 'CANCEL_DELETION': {
-      await pool.query(`
-        UPDATE operator_settings
-        SET account_status = 'ACTIVE',
-            deletion_scheduled_at = null,
-            updated_at = now()
-        WHERE account_id = $1
-      `, [accountId]);
+      await withTransaction('READ COMMITTED', async (tx) => {
+        await tx.query(`
+          UPDATE accounts
+          SET status = 'ACTIVE',
+              updated_at = now()
+          WHERE account_id = $1
+            AND status = 'PENDING_DELETION'
+        `, [accountId]);
+
+        await tx.query(`
+          UPDATE operator_settings
+          SET account_status = 'ACTIVE',
+              deletion_scheduled_at = null,
+              updated_at = now()
+          WHERE account_id = $1
+        `, [accountId]);
+
+        await logEvent(tx, {
+          accountId,
+          ...(currentSessionId ? { sessionId: currentSessionId } : {}),
+          eventType: 'ACCOUNT_DELETION_CANCELLED',
+          severity: 'MEDIUM',
+          actorType: 'USER',
+          actorId: accountId,
+          result: 'SUCCESS',
+          reason: 'user_cancelled_deletion'
+        });
+      });
 
       return {
         requestId,
         status: 'ACCEPTED',
         section: 'SECURITY',
-        message: 'Account deletion cancelled'
+        message: 'Account deletion cancelled',
+        data: { accountStatus: 'ACTIVE', deletionScheduledAt: null }
       };
     }
 
@@ -465,4 +519,107 @@ export async function processSettingsIntent(accountId, intent, context = {}) {
     default:
       return { requestId, status: 'REJECTED', message: `Unknown intent type: ${type}` };
   }
+}
+
+/**
+ * Explicitly cancel a scheduled pending account deletion after verifying credentials.
+ * Existing revoked sessions remain revoked so the user must deliberately sign in again.
+ * @param {string} email
+ * @param {string} password
+ * @returns {Promise<{ cancelled: true, accountStatus: 'ACTIVE', deletionScheduledAt: null }>}
+ */
+export async function cancelPendingAccountDeletion(email, password) {
+  const normalizedEmail = typeof email === 'string' ? email.trim().toLowerCase() : '';
+  const rawPassword = typeof password === 'string' ? password : '';
+  if (!normalizedEmail || !rawPassword) {
+    const err = /** @type {any} */ (new Error('Email and password are required to cancel scheduled deletion'));
+    err.status = 400;
+    err.code = 'VALIDATION';
+    throw err;
+  }
+
+  return withTransaction('READ COMMITTED', async (tx) => {
+    const accRes = await tx.query(
+      `SELECT a.account_id, a.credentials_hash, a.status,
+              s.account_status, s.deletion_scheduled_at
+       FROM accounts a
+       LEFT JOIN operator_settings s ON s.account_id = a.account_id
+       WHERE LOWER(a.email) = LOWER($1)
+       LIMIT 1
+       FOR UPDATE OF a`,
+      [normalizedEmail]
+    );
+
+    const account = accRes.rows[0] || null;
+    if (!account) {
+      await verifyPassword(rawPassword, DUMMY_ARGON2_HASH).catch(() => false);
+      const err = /** @type {any} */ (new Error('Invalid email or password'));
+      err.status = 401;
+      err.code = 'BE_AUTH_INVALID_CREDENTIALS';
+      throw err;
+    }
+
+    const valid = account.credentials_hash && account.credentials_hash !== '!DELETED!'
+      ? await verifyPassword(rawPassword, account.credentials_hash).catch(() => false)
+      : false;
+    if (!valid) {
+      const err = /** @type {any} */ (new Error('Invalid email or password'));
+      err.status = 401;
+      err.code = 'BE_AUTH_INVALID_CREDENTIALS';
+      throw err;
+    }
+
+    if (account.status === 'DELETED' || account.account_status === 'DELETED') {
+      const err = /** @type {any} */ (new Error('This account has already been permanently deleted.'));
+      err.status = 403;
+      err.code = 'ACCOUNT_DELETED';
+      throw err;
+    }
+
+    const isPending = account.status === 'PENDING_DELETION' || account.account_status === 'PENDING_DELETION';
+    if (!isPending) {
+      const err = /** @type {any} */ (new Error('No scheduled deletion is pending for this account.'));
+      err.status = 409;
+      err.code = 'ACCOUNT_NOT_PENDING_DELETION';
+      throw err;
+    }
+
+    const scheduledAt = account.deletion_scheduled_at ? new Date(account.deletion_scheduled_at) : null;
+    if (scheduledAt && Number.isFinite(scheduledAt.getTime()) && scheduledAt <= new Date()) {
+      const err = /** @type {any} */ (new Error('The 14-day deletion grace period has already elapsed.'));
+      err.status = 409;
+      err.code = 'DELETION_GRACE_PERIOD_EXPIRED';
+      throw err;
+    }
+
+    await tx.query(
+      `UPDATE accounts SET status = 'ACTIVE', updated_at = now() WHERE account_id = $1`,
+      [account.account_id]
+    );
+
+    await tx.query(
+      `UPDATE operator_settings
+       SET account_status = 'ACTIVE',
+           deletion_scheduled_at = NULL,
+           updated_at = now()
+       WHERE account_id = $1`,
+      [account.account_id]
+    );
+
+    await logEvent(tx, {
+      accountId: account.account_id,
+      eventType: 'ACCOUNT_DELETION_CANCELLED',
+      severity: 'MEDIUM',
+      actorType: 'USER',
+      actorId: account.account_id,
+      result: 'SUCCESS',
+      reason: 'user_cancelled_deletion'
+    });
+
+    return {
+      cancelled: true,
+      accountStatus: 'ACTIVE',
+      deletionScheduledAt: null
+    };
+  });
 }

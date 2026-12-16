@@ -369,14 +369,19 @@ export async function errorHandler(err, req, res, next) {
       }
     : {};
 
+  const lifecycleExtras = (err && typeof err === 'object' && err.deletionScheduledAt !== undefined)
+    ? { deletionScheduledAt: err.deletionScheduledAt }
+    : {};
+
   // If request was a signed Protocol Envelope, return signed envelope with error
   if (req.envelope || (req.body && req.body.version === 2)) {
     try {
-      const signedError = await buildEnvelope({ error: errorObj, ...seatRecoveryExtras }, 0);
+      const signedError = await buildEnvelope({ error: errorObj, ...seatRecoveryExtras, ...lifecycleExtras }, 0);
       return res.json({
         ...signedError,
         error: errorObj,
-        ...seatRecoveryExtras
+        ...seatRecoveryExtras,
+        ...lifecycleExtras
       });
     } catch (signErr) {
       errLogger.error({ event: 'error_sign_failed', signErr, traceId }, 'Failed to sign error response (KMS down?)');
@@ -396,6 +401,7 @@ export async function errorHandler(err, req, res, next) {
   // Otherwise return standard JSON error
   return res.json({
     error: errorObj,
-    ...seatRecoveryExtras
+    ...seatRecoveryExtras,
+    ...lifecycleExtras
   });
 }

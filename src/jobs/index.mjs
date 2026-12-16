@@ -6,6 +6,7 @@ import { scheduleSubscriptions } from './subscription-scheduler.mjs';
 import { cleanupStaleTransfers } from './transfer-cleanup.mjs';
 import { verifyAuditChain } from './audit-verification.mjs';
 import { syncLicenses } from './license-sync.mjs';
+import { purgeExpiredAccountDeletions } from './account-deletion-purge.mjs';
 import {
   runPendingCheckoutSweep,
   runPendingRefundSweep,
@@ -22,6 +23,7 @@ export function initializeJobs() {
   registerJob('payment-tx-reconciliation', 60 * 60 * 1000, () => runProviderTransactionReconciliation({ maxPages: 3 })); // every 1 hour
   registerJob('audit-verification', 15 * 60 * 1000, verifyAuditChain); // every 15 mins
   registerJob('license-sync', 60 * 60 * 1000, syncLicenses); // every 1 hour
+  registerJob('account-deletion-purge', 60 * 60 * 1000, () => purgeExpiredAccountDeletions()); // every 1 hour
   
   startScheduler();
 }

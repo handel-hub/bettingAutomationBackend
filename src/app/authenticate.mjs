@@ -128,6 +128,69 @@ export async function authenticate(email, password, machineId, protocolVersion, 
       err.code = 'EMAIL_NOT_VERIFIED';
       return { _authFailedError: err };
     }
+
+    const settingsStateRes = await client.query(
+      `SELECT account_status, deletion_scheduled_at
+       FROM operator_settings
+       WHERE account_id = $1
+       LIMIT 1
+       FOR UPDATE`,
+      [account.account_id]
+    );
+    const settingsRow = settingsStateRes.rows[0] || null;
+    const effectiveAccountStatus = account.status === 'ACTIVE' && settingsRow?.account_status === 'PENDING_DELETION'
+      ? 'PENDING_DELETION'
+      : account.status;
+
+    if (effectiveAccountStatus === 'DELETED' || settingsRow?.account_status === 'DELETED') {
+      await logEvent(client, {
+        accountId: account.account_id,
+        eventType: 'LOGIN_FAILURE',
+        severity: 'MEDIUM',
+        actorType: 'USER',
+        result: 'DENIED',
+        reason: 'account_deleted'
+      });
+      const err = /** @type {any} */ (new Error('This account has been permanently deleted.'));
+      err.status = 403;
+      err.code = 'ACCOUNT_DELETED';
+      return { _authFailedError: err };
+    }
+
+    if (effectiveAccountStatus === 'PENDING_DELETION') {
+      await logEvent(client, {
+        accountId: account.account_id,
+        eventType: 'LOGIN_FAILURE',
+        severity: 'MEDIUM',
+        actorType: 'USER',
+        result: 'DENIED',
+        reason: 'account_pending_deletion'
+      });
+      const scheduledIso = settingsRow?.deletion_scheduled_at
+        ? new Date(settingsRow.deletion_scheduled_at).toISOString()
+        : null;
+      const err = /** @type {any} */ (new Error(
+        'This account is scheduled for permanent deletion and cannot sign in until deletion is cancelled.'
+      ));
+      err.status = 403;
+      err.code = 'ACCOUNT_PENDING_DELETION';
+      err.deletionScheduledAt = scheduledIso;
+      return { _authFailedError: err };
+    }
+
+    if (effectiveAccountStatus === 'LOCKED') {
+      const err = /** @type {any} */ (new Error('Account is temporarily locked.'));
+      err.status = 423;
+      err.code = 'ACCOUNT_LOCKED';
+      return { _authFailedError: err };
+    }
+
+    if (effectiveAccountStatus === 'SUSPENDED') {
+      const err = /** @type {any} */ (new Error('Account is suspended.'));
+      err.status = 403;
+      err.code = 'ACCOUNT_SUSPENDED';
+      return { _authFailedError: err };
+    }
     
     let sessionId = null;
     let authRecordId = null;
