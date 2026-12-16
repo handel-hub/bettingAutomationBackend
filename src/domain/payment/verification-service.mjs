@@ -201,6 +201,7 @@ export function normalizeProviderTransaction(providerName, rawTx, fallbackRefere
  * @param {string} [params.requestedPlanId] - Fallback plan hint for legacy/unbound flows
  * @param {string} [params.requestedBillingInterval]
  * @param {'verify_endpoint' | 'webhook_worker' | 'reconciliation'} [params.source='verify_endpoint']
+ * @param {boolean} [params.requireCheckoutSession=false] - Reject unknown/expired/foreign local checkout sessions before contacting provider
  * @param {any} [params.providerInstance] - Optional DI override for tests
  */
 export async function verifyAndRecordPayment({
@@ -211,20 +212,118 @@ export async function verifyAndRecordPayment({
   requestedPlanId = undefined,
   requestedBillingInterval = undefined,
   source = 'verify_endpoint',
+  requireCheckoutSession = false,
   providerInstance = undefined
 }) {
   const provider = providerInstance || getProvider();
-  let checkoutProvider = null;
-  if (!providerName && reference) {
-    try {
-      const preSess = await findCheckoutSessionByReference(getPool(), String(reference).trim());
-      if (preSess?.provider) {
-        checkoutProvider = String(preSess.provider).trim().toLowerCase();
+  const trimmedRef = reference ? String(reference).trim() : '';
+  const pool = getPool();
+
+  let preSess = null;
+  if (trimmedRef) {
+    if (requireCheckoutSession) {
+      preSess = await findCheckoutSessionByReference(pool, trimmedRef);
+    } else {
+      try {
+        preSess = await findCheckoutSessionByReference(pool, trimmedRef);
+      } catch {
+        preSess = null;
       }
-    } catch {
-      // Best-effort lookup; full check occurs inside transaction below
     }
   }
+
+  // Always enforce local tenant ownership BEFORE calling the provider whenever the checkout exists
+  if (callerAccountId && preSess?.account_id && preSess.account_id !== callerAccountId) {
+    const err = new Error('Transaction reference was initiated by a different account');
+    // @ts-ignore
+    err.status = 403;
+    // @ts-ignore
+    err.code = 'CROSS_TENANT_REFERENCE_DENIED';
+    throw err;
+  }
+
+  // Strict pre-provider validation for HTTP checkout verification requests
+  if (requireCheckoutSession) {
+    if (!preSess) {
+      const err = new Error('Checkout session not found');
+      // @ts-ignore
+      err.status = 404;
+      // @ts-ignore
+      err.code = 'CHECKOUT_SESSION_NOT_FOUND';
+      throw err;
+    }
+
+    if (preSess.status === 'SUCCEEDED' && !providerTxId) {
+      const redeemedPay = await findRedeemedPaymentForCheckout(pool, preSess.session_id, null);
+      if (redeemedPay) {
+        const settledOutcome = await withTransaction('READ COMMITTED', async (client) => {
+          const redemption = await redeemPayment(client, { paymentId: redeemedPay.payment_id });
+          const reviewRes = await client.query(
+            `SELECT 1 FROM payment_review_cases WHERE payment_id = $1 LIMIT 1`,
+            [redeemedPay.payment_id]
+          );
+          const txRowRes = await client.query(
+            `SELECT * FROM payment_transactions WHERE payment_id = $1 LIMIT 1`,
+            [redeemedPay.payment_id]
+          );
+          return {
+            verified: redemption.redeemed,
+            requiresReview: reviewRes.rows.length > 0,
+            code: null,
+            error: null,
+            payment: txRowRes.rows[0] || redeemedPay,
+            redemption,
+            postCommitEvents: []
+          };
+        });
+        return settledOutcome;
+      }
+    }
+
+    const expiresAt = preSess.expires_at ? new Date(preSess.expires_at) : null;
+    const isPastExpiry = Boolean(expiresAt && Number.isFinite(expiresAt.getTime()) && expiresAt <= new Date());
+    if (preSess.status === 'EXPIRED' || (isPastExpiry && !['SUCCEEDED', 'PROCESSING'].includes(preSess.status))) {
+      if (preSess.status !== 'EXPIRED') {
+        try {
+          await updateCheckoutSessionState(pool, preSess.session_id, {
+            status: 'EXPIRED',
+            last_error_code: 'CHECKOUT_SESSION_EXPIRED',
+            last_error_message: 'Checkout session expired'
+          });
+        } catch {
+          // Best-effort status persistence
+        }
+      }
+      const err = new Error('Checkout session has expired');
+      // @ts-ignore
+      err.status = 410;
+      // @ts-ignore
+      err.code = 'CHECKOUT_SESSION_EXPIRED';
+      throw err;
+    }
+
+    if (preSess.status === 'CANCELLED') {
+      const err = new Error('Checkout session was cancelled');
+      // @ts-ignore
+      err.status = 409;
+      // @ts-ignore
+      err.code = 'CHECKOUT_SESSION_CANCELLED';
+      throw err;
+    }
+
+    if (preSess.status === 'FAILED' || preSess.status === 'ABANDONED') {
+      const err = new Error('Checkout session is no longer eligible for verification');
+      // @ts-ignore
+      err.status = 409;
+      // @ts-ignore
+      err.code = 'CHECKOUT_SESSION_INVALID_STATE';
+      throw err;
+    }
+  }
+
+  const checkoutProvider = !providerName && preSess?.provider
+    ? String(preSess.provider).trim().toLowerCase()
+    : null;
   const effectiveProviderName = /** @type {'paystack' | 'flutterwave' | 'stub'} */ (
     providerName || checkoutProvider || process.env.PAYMENT_PROVIDER || 'paystack'
   );

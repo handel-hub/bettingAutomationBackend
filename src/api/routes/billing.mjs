@@ -193,7 +193,8 @@ async function handleVerify(req, res, next) {
       outcome = await verifyAndRecordPayment({
         reference: String(reference).trim(),
         callerAccountId: accountId,
-        source: 'verify_endpoint'
+        source: 'verify_endpoint',
+        requireCheckoutSession: true
       });
     } catch (verifyErr) {
       const status = verifyErr?.status || 400;

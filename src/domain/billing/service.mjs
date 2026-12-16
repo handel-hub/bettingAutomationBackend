@@ -81,7 +81,7 @@ export async function getBillingSnapshot(accountId) {
   const availableActions = ['UPDATE_PAYMENT', 'CONTACT_SUPPORT'];
   if (sub?.status === 'ACTIVE') {
     availableActions.push('CANCEL_SUBSCRIPTION');
-  } else if (sub?.status === 'CANCELLED') {
+  } else if (sub?.status === 'CANCELLED' && sub.current_period_end && new Date(sub.current_period_end) > new Date()) {
     availableActions.push('RESUME_SUBSCRIPTION');
   }
 
