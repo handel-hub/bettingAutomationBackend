@@ -29,8 +29,17 @@ export async function getSubscriptionPlansCatalog() {
     currency = row.currency || currency;
     currencySymbol = row.currency_symbol || currencySymbol;
 
-    const monthlyPrice = Number(row.monthly_price);
-    const annualPrice = Number(row.annual_price);
+    const monthlyPrice = row.monthly_price !== null && row.monthly_price !== undefined
+      ? Number(row.monthly_price)
+      : null;
+    const annualPrice = row.annual_price !== null && row.annual_price !== undefined
+      ? Number(row.annual_price)
+      : null;
+
+    const availableBillingIntervals = [
+      ...(monthlyPrice !== null && monthlyPrice > 0 ? ['Monthly'] : []),
+      ...(annualPrice !== null && annualPrice > 0 ? ['Annual'] : [])
+    ];
 
     return {
       id: row.plan_id,
@@ -48,7 +57,7 @@ export async function getSubscriptionPlansCatalog() {
       },
       features: Array.isArray(row.features) ? row.features : [],
       entitlements: row.entitlements || {},
-      availableBillingIntervals: ['Monthly', 'Annual']
+      availableBillingIntervals
     };
   });
 
