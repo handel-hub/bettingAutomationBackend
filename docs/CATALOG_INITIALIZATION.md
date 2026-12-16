@@ -26,3 +26,55 @@ Before exposing `/apps/*` or `/download/*` in production or running seeded catal
 ## Desktop Electron Auto-Update Channel (`system_versions`)
 
 Workstation updater feeds (`GET /api/v1/updates/:channel/latest.yml`) are registered separately via `POST /api/v1/updates/admin/releases` (`SUPER_ADMIN` JWT + R2 `HeadObject` verification in `src/domain/updates/service.mjs`).
+
+## Automated Consumer Catalog Registration (`POST /api/v1/apps/admin/releases`)
+
+- **Endpoint:** `POST /api/v1/apps/admin/releases`
+- **Authorization:** `Authorization: Bearer <SUPER_ADMIN_SESSION_TOKEN>` (`SUPER_ADMIN` role required; returns `401` if unauthenticated, `403` if insufficient role).
+- **R2 Object-Key Format:** Must match immutable versioned path `releases/<platform>/<arch>/<version>/<filename>` (no `..`, `//`, `\`, or `http(s)://` URLs).
+- **R2 & SHA-256 Verification Behavior:**
+  - Calls R2 `headObject(r2Key)` before writing to PostgreSQL (`404 ARTIFACT_NOT_FOUND` if missing, `502 STORAGE_ERROR` on storage failure).
+  - Enforces `ContentLength === sizeBytes` (`409 SIZE_MISMATCH` if unequal).
+  - If R2 object metadata (`Metadata.sha256` or `ChecksumSHA256`) is present and mismatches `sha256`, rejects with `409 CHECKSUM_MISMATCH`.
+  - If R2 metadata omits a SHA-256 digest, the endpoint does **not** download the binary or claim cryptographic verification; it records `checksumVerified: false` and `checksumVerification: "head_size_only"`. (Desktop CI should set `--metadata sha256=<HEX>` when uploading to R2 to enable `r2_metadata_sha256` verification.)
+- **Idempotency & Semver Latest Rules:**
+  - Runs inside a `SERIALIZABLE` transaction across `apps`, `app_releases`, `app_release_builds`, and `security_events` (`ADMIN_ACTION`).
+  - Identical repeat registration returns `200` with `idempotent: true`.
+  - Conflicting build metadata (`r2Key`, `filename`, `sizeBytes`, or `sha256`) for an existing `(app, version, platform)` returns `409 RELEASE_BUILD_CONFLICT` without overwriting.
+  - `is_latest` is set `true` only when the registered `version` is strictly newer (by semver) than existing releases for that app; older backfills preserve the current latest release.
+
+### Request Schema (`.strict()` — unknown fields return `400 VALIDATION_ERROR`)
+
+```json
+{
+  "slug": "handel-desktop",
+  "name": "HANDEL Desktop",
+  "version": "1.0.0",
+  "platform": "windows",
+  "r2Key": "releases/windows/x64/1.0.0/HANDEL-Setup-1.0.0.exe",
+  "filename": "HANDEL-Setup-1.0.0.exe",
+  "sizeBytes": 94371840,
+  "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "notes": ["Initial production release"],
+  "category": "Trading",
+  "summary": "HANDEL desktop workstation",
+  "iconUrl": "https://handel.bid/icon.png"
+}
+```
+
+### Response Schema (`201 Created` on new build, `200 OK` on idempotent repeat)
+
+```json
+{
+  "idempotent": false,
+  "checksumVerified": true,
+  "checksumVerification": "r2_metadata_sha256",
+  "app": { "id": "handel-desktop", "slug": "handel-desktop", "name": "HANDEL Desktop", "platforms": ["windows"], "isActive": true },
+  "release": { "id": "...", "version": "1.0.0", "isLatest": true, "releasedAt": "...", "notes": ["Initial production release"] },
+  "build": { "id": "...", "platform": "windows", "r2Key": "releases/windows/x64/1.0.0/HANDEL-Setup-1.0.0.exe", "filename": "HANDEL-Setup-1.0.0.exe", "sizeBytes": 94371840, "sha256": "aaaa..." }
+}
+```
+
+### CI Integration
+
+After uploading the immutable versioned artifact to R2 with `--metadata sha256=$SHA256`, the desktop release workflow calls `POST https://api.handel.bid/api/v1/apps/admin/releases` with a `SUPER_ADMIN` token, then verifies `GET /api/v1/apps` includes the new release.
