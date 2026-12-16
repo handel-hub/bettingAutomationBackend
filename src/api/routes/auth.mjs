@@ -10,9 +10,30 @@ const router = Router();
 
 router.post('/init', ipRateLimiter, authAccountRateLimiter, async (req, res, next) => {
   try {
-    const payload = (req.body && req.body.payload && typeof req.body.payload === 'object') ? req.body.payload : req.body;
-    const { email, password, machineId, protocolVersion, clientNonce, machineProof } = payload;
-    
+    const payload = (req.body && req.body.payload && typeof req.body.payload === 'object') ? req.body.payload : (req.body || {});
+    const {
+      email,
+      password,
+      machineId,
+      protocolVersion,
+      clientNonce,
+      machineProof,
+      clientType,
+      sessionType,
+    } = payload;
+
+    const hasExplicitMachineId =
+      Object.prototype.hasOwnProperty.call(payload, 'machineId') &&
+      machineId !== undefined &&
+      machineId !== null;
+    const hasMachineProof = machineProof !== undefined && machineProof !== null;
+    const requestedType = String(clientType || sessionType || '').trim().toUpperCase();
+    const isDesktopIntent =
+      hasExplicitMachineId ||
+      hasMachineProof ||
+      requestedType === 'DESKTOP' ||
+      requestedType === 'MACHINE';
+
     if (!email || !password) {
       const err = /** @type {any} */ (new Error('Missing credentials'));
       err.status = 400;
@@ -23,10 +44,11 @@ router.post('/init', ipRateLimiter, authAccountRateLimiter, async (req, res, nex
     const authResult = await authenticate(
       email,
       password,
-      machineId || null,
+      hasExplicitMachineId ? machineId : null,
       protocolVersion || 2,
       clientNonce || 'dummy',
-      machineProof || null
+      machineProof || null,
+      { authIntent: isDesktopIntent ? 'DESKTOP' : 'WEB' }
     );
     
     const responsePayload = {

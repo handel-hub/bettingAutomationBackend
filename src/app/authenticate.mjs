@@ -71,9 +71,10 @@ async function verifyMachineCryptographicProof(machine, machineProof, clientNonc
  * @param {number} protocolVersion 
  * @param {string} clientNonce 
  * @param {{ installationId?: string, publicKeyHex?: string, signature?: string, selfSignature?: string } | null} [machineProof]
+ * @param {{ authIntent?: 'DESKTOP' | 'WEB' }} [options]
  * @returns {Promise<any>}
  */
-export async function authenticate(email, password, machineId, protocolVersion, clientNonce, machineProof = null) {
+export async function authenticate(email, password, machineId, protocolVersion, clientNonce, machineProof = null, options = {}) {
   const txResult = await withTransaction('SERIALIZABLE', async (client) => {
     // 1. Lock account and verify credentials
     const account = await getAccountByEmailForUpdate(client, email);
@@ -204,7 +205,31 @@ export async function authenticate(email, password, machineId, protocolVersion, 
     let capabilities = [];
     let evictedMachineIds = [];
 
-    if (machineId) {
+    const hasExplicitMachineId = machineId !== undefined && machineId !== null;
+    const hasMachineProof = machineProof !== undefined && machineProof !== null;
+    const isDesktopRequest = options?.authIntent === 'DESKTOP' || hasExplicitMachineId || hasMachineProof;
+
+    if (isDesktopRequest) {
+      const validMachineIdFormat =
+        typeof machineId === 'string' &&
+        /^[A-Za-z0-9][A-Za-z0-9._:-]{2,127}$/.test(machineId.trim());
+
+      if (!validMachineIdFormat) {
+        await logEvent(client, {
+          accountId: account.account_id,
+          eventType: 'LOGIN_FAILURE',
+          severity: 'LOW',
+          actorType: 'USER',
+          result: 'DENIED',
+          reason: 'invalid_or_missing_machine_id',
+        });
+        const err = /** @type {any} */ (new Error('A valid registered machineId is required for desktop authentication.'));
+        err.status = 400;
+        err.code = 'INVALID_FORMAT';
+        return { _authFailedError: err };
+      }
+
+      const normalizedMachineId = machineId.trim();
       const machineRes = await client.query(
         `SELECT * FROM machines
          WHERE (machine_id::text = $1 OR installation_id = $1 OR descriptor->>'hardwareId' = $1)
@@ -218,12 +243,28 @@ export async function authenticate(email, password, machineId, protocolVersion, 
            created_at ASC
          LIMIT 1
          FOR UPDATE`,
-        [machineId]
+        [normalizedMachineId]
       );
       
       if (machineRes.rows.length > 0) {
         const machine = machineRes.rows[0];
         actualMachineId = machine.machine_id;
+
+        if (!['REGISTERED', 'VERIFIED', 'REVOKED'].includes(machine.status)) {
+          await logEvent(client, {
+            accountId: account.account_id,
+            machineId: actualMachineId,
+            eventType: 'LOGIN_FAILURE',
+            severity: 'MEDIUM',
+            actorType: 'SYSTEM',
+            result: 'DENIED',
+            reason: `ineligible_machine_status:${machine.status}`
+          });
+          const err = /** @type {any} */ (new Error('MACHINE_REVOKED: Workstation is not eligible for authentication'));
+          err.status = 403;
+          err.code = 'MACHINE_REVOKED';
+          return { _authFailedError: err };
+        }
 
         if (machineProof) {
           const proofCheck = await verifyMachineCryptographicProof(machine, machineProof, clientNonce);
@@ -386,8 +427,8 @@ export async function authenticate(email, password, machineId, protocolVersion, 
         const machinePolicy = getMachineSessionPolicy();
         issuedSessionPolicy = machinePolicy;
         const insertSessionRes = await client.query(`
-          INSERT INTO sessions (account_id, machine_id, status, session_generation, renew_after, expires_at, session_protocol_version)
-          VALUES ($1, $2, 'AUTHENTICATED', $3, $4, $5, $6)
+          INSERT INTO sessions (account_id, machine_id, session_type, status, session_generation, renew_after, expires_at, session_protocol_version)
+          VALUES ($1, $2, 'DESKTOP', 'AUTHENTICATED', $3, $4, $5, $6)
           RETURNING session_id
         `, [account.account_id, actualMachineId, sessionGeneration, machinePolicy.renewAfter, machinePolicy.expiresAt, protocolVersion]);
         sessionId = insertSessionRes.rows[0].session_id;
@@ -423,10 +464,19 @@ export async function authenticate(email, password, machineId, protocolVersion, 
           });
         }
       } else {
-        // Machine ID unrecognized -> fallback to PARTIAL session
-        isPartial = true;
-        const { randomUUID } = await import('crypto');
-        sessionId = randomUUID();
+        await logEvent(client, {
+          accountId: account.account_id,
+          eventType: 'LOGIN_FAILURE',
+          severity: 'MEDIUM',
+          actorType: 'USER',
+          result: 'DENIED',
+          reason: 'unregistered_machine',
+          metadata: { presentedMachineId: normalizedMachineId }
+        });
+        const err = /** @type {any} */ (new Error('Workstation is not registered. Register this device before signing in.'));
+        err.status = 403;
+        err.code = 'MACHINE_NOT_FOUND';
+        return { _authFailedError: err };
       }
     } else {
       // No machine ID provided -> persist a WEB session in PostgreSQL (INT-001)
