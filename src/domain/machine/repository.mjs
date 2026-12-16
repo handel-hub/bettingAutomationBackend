@@ -51,6 +51,7 @@ export async function findByInstallationAndPublicKey(client, installationId, pub
  * Find suspected clones:
  * - same installation_id with a different public_key_hex, OR
  * - same public_key_hex with a different installation_id
+ * Returns conflicting machine metadata for explainable classification and security auditing.
  * @param {import('pg').PoolClient | import('pg').Pool} client
  * @param {string} installationId
  * @param {string} publicKeyHex
@@ -59,13 +60,54 @@ export async function findByInstallationAndPublicKey(client, installationId, pub
 export async function findClones(client, installationId, publicKeyHex) {
   const runner = client || getPool();
   const res = await runner.query(
-    `SELECT machine_id
+    `SELECT machine_id, installation_id, public_key_hex, account_id, status, created_at
      FROM machines
      WHERE (installation_id = $1 AND public_key_hex != $2)
         OR (public_key_hex = $2 AND installation_id != $1)`,
     [installationId, publicKeyHex]
   );
   return res.rows;
+}
+
+/**
+ * Classifies clone conflicts into deterministic, non-PII-leaking security metadata.
+ * @param {any[]} clones
+ * @param {string} installationId
+ * @param {string} publicKeyHex
+ * @param {string | null} [accountId]
+ * @returns {{ conflictType: string, message: string, crossAccount: boolean, matchedMachineIds: string[], matchedStatuses: string[] }}
+ */
+export function classifyCloneConflict(clones, installationId, publicKeyHex, accountId = null) {
+  const list = Array.isArray(clones) ? clones : [];
+  const normKey = String(publicKeyHex || '').trim().toLowerCase();
+  const hasInstallConflict = list.some(
+    (c) => c.installation_id === installationId && String(c.public_key_hex || '').toLowerCase() !== normKey
+  );
+  const hasPubKeyConflict = list.some(
+    (c) => String(c.public_key_hex || '').toLowerCase() === normKey && c.installation_id !== installationId
+  );
+
+  let conflictType = 'CLONE_SUSPECTED';
+  let message = 'CLONE_SUSPECTED: Conflicting cryptographic machine identity detected.';
+  if (hasInstallConflict && hasPubKeyConflict) {
+    conflictType = 'DUAL_IDENTITY_KEY_CONFLICT';
+    message = 'CLONE_SUSPECTED: Conflicting installation ID and public key bindings detected.';
+  } else if (hasInstallConflict) {
+    conflictType = 'INSTALLATION_KEY_CONFLICT';
+    message = 'CLONE_SUSPECTED: This installation identifier is already bound to a different cryptographic public key.';
+  } else if (hasPubKeyConflict) {
+    conflictType = 'PUBLIC_KEY_INSTALLATION_CONFLICT';
+    message = 'CLONE_SUSPECTED: This cryptographic public key is already bound to a different workstation installation.';
+  }
+
+  const crossAccount = Boolean(accountId && list.some((c) => c.account_id && c.account_id !== accountId));
+  return {
+    conflictType,
+    message,
+    crossAccount,
+    matchedMachineIds: list.map((c) => c.machine_id).filter(Boolean),
+    matchedStatuses: [...new Set(list.map((c) => c.status).filter(Boolean))],
+  };
 }
 
 /**

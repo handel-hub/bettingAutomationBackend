@@ -11,7 +11,8 @@ import {
   enforceSeatLimitWithDormancyReclamation,
   createSeatRecoveryToken,
   listMachinesForSeatRecovery,
-  findClones
+  findClones,
+  classifyCloneConflict
 } from '../domain/machine/repository.mjs';
 import { getPool } from '../persistence/connection.mjs';
 import { getMachineSessionPolicy, getWebSessionPolicy } from '../config/session-policy.mjs';
@@ -22,16 +23,25 @@ const DUMMY_ARGON2_HASH = '$argon2id$v=19$m=65536,t=3,p=1$PiOvQnUc2ju2CCzdXcmXDQ
 
 async function verifyMachineCryptographicProof(machine, machineProof, clientNonce) {
   if (!machineProof || typeof machineProof !== 'object') {
-    return { valid: false, isClone: false };
+    return { valid: false, isClone: false, conflictType: null };
+  }
+  const hardwareId = String(machine.descriptor?.hardwareId || machine.installation_id || '').replace(/^inst_/, '');
+  const presentedInstId = machineProof.installationId ? String(machineProof.installationId).trim() : null;
+  if (
+    presentedInstId &&
+    presentedInstId !== machine.installation_id &&
+    presentedInstId !== hardwareId &&
+    presentedInstId !== `inst_${hardwareId}`
+  ) {
+    return { valid: false, isClone: true, conflictType: 'PUBLIC_KEY_INSTALLATION_CONFLICT' };
   }
   const presentedPubHex = machineProof.publicKeyHex ? String(machineProof.publicKeyHex).trim().toLowerCase() : null;
   if (presentedPubHex && presentedPubHex !== String(machine.public_key_hex).toLowerCase()) {
-    return { valid: false, isClone: true };
+    return { valid: false, isClone: true, conflictType: 'INSTALLATION_KEY_CONFLICT' };
   }
-  const hardwareId = String(machine.descriptor?.hardwareId || machine.installation_id || '').replace(/^inst_/, '');
   const sig = machineProof.signature || machineProof.selfSignature || null;
   if (!sig || !machine.public_key_hex) {
-    return { valid: false, isClone: false };
+    return { valid: false, isClone: false, conflictType: null };
   }
   const { verify } = await import('../crypto/ed25519.mjs');
   const pubBuf = Buffer.from(machine.public_key_hex, 'hex');
@@ -47,11 +57,11 @@ async function verifyMachineCryptographicProof(machine, machineProof, clientNonc
   for (const msgBuf of candidates) {
     try {
       if (verify(pubBuf, msgBuf, sig)) {
-        return { valid: true, isClone: false };
+        return { valid: true, isClone: false, conflictType: null };
       }
     } catch {}
   }
-  return { valid: false, isClone: false };
+  return { valid: false, isClone: false, conflictType: null };
 }
 
 /**
@@ -155,15 +165,33 @@ export async function authenticate(email, password, machineId, protocolVersion, 
         if (machineProof) {
           const proofCheck = await verifyMachineCryptographicProof(machine, machineProof, clientNonce);
           if (proofCheck.isClone) {
-            const err = /** @type {any} */ (new Error('CLONE_SUSPECTED'));
+            const conflictType = proofCheck.conflictType || 'INSTALLATION_KEY_CONFLICT';
+            await logEvent(client, {
+              accountId: account.account_id,
+              machineId: actualMachineId,
+              eventType: 'MACHINE_CLONE_DETECTED',
+              severity: 'HIGH',
+              actorType: 'USER',
+              result: 'DENIED',
+              reason: conflictType,
+              metadata: {
+                conflictType,
+                crossAccount: Boolean(machine.account_id && machine.account_id !== account.account_id),
+                installationId: machine.installation_id,
+              }
+            });
+            const err = /** @type {any} */ (new Error(`CLONE_SUSPECTED: ${conflictType === 'PUBLIC_KEY_INSTALLATION_CONFLICT'
+              ? 'Cryptographic key does not match presented installation ID'
+              : 'Presented public key conflicts with registered installation ID'}`));
             err.status = 403;
             err.code = 'CLONE_SUSPECTED';
             return { _authFailedError: err };
           }
-          if (!proofCheck.valid && machine.status === 'REVOKED') {
-            const err = /** @type {any} */ (new Error('MACHINE_REVOKED'));
+          if (!proofCheck.valid) {
+            const isRevoked = machine.status === 'REVOKED';
+            const err = /** @type {any} */ (new Error(isRevoked ? 'MACHINE_REVOKED' : 'INVALID_SIGNATURE'));
             err.status = 403;
-            err.code = 'MACHINE_REVOKED';
+            err.code = isRevoked ? 'MACHINE_REVOKED' : 'INVALID_SIGNATURE';
             return { _authFailedError: err };
           }
         }
@@ -185,8 +213,19 @@ export async function authenticate(email, password, machineId, protocolVersion, 
             return { _authFailedError: err };
           }
           const clones = await findClones(client, machine.installation_id, machine.public_key_hex);
-          if (clones.length > 0 && machineProof.publicKeyHex && machineProof.publicKeyHex !== machine.public_key_hex) {
-            const err = /** @type {any} */ (new Error('CLONE_SUSPECTED'));
+          if (clones.length > 0 && machineProof.publicKeyHex && machineProof.publicKeyHex.trim().toLowerCase() !== String(machine.public_key_hex).toLowerCase()) {
+            const details = classifyCloneConflict(clones, machine.installation_id, machineProof.publicKeyHex, account.account_id);
+            await logEvent(client, {
+              accountId: account.account_id,
+              machineId: actualMachineId,
+              eventType: 'MACHINE_CLONE_DETECTED',
+              severity: 'HIGH',
+              actorType: 'USER',
+              result: 'DENIED',
+              reason: details.conflictType,
+              metadata: { conflictType: details.conflictType, crossAccount: details.crossAccount }
+            });
+            const err = /** @type {any} */ (new Error(details.message));
             err.status = 403;
             err.code = 'CLONE_SUSPECTED';
             return { _authFailedError: err };

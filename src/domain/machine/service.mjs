@@ -1,8 +1,11 @@
 // @ts-check
 import { withTransaction } from '../../persistence/transaction.mjs';
+import { getPool } from '../../persistence/connection.mjs';
+import { logEvent } from '../audit/service.mjs';
 import {
   findByInstallationAndPublicKey,
   findClones,
+  classifyCloneConflict,
   enforceSeatLimitWithDormancyReclamation,
   createMachine,
   bindExistingMachineAccount,
@@ -172,7 +175,18 @@ export async function register(installationId, publicKeyHex, descriptor, selfSig
         // Clone detection (installation_id key mismatch or public_key_hex installation mismatch)
         const clones = await findClones(client, normalizedInstallationId, normalizedPubKeyHex);
         if (clones.length > 0) {
-          throw createServiceError('CLONE_SUSPECTED', 'CLONE_SUSPECTED', 403);
+          const details = classifyCloneConflict(clones, normalizedInstallationId, normalizedPubKeyHex, accountId);
+          const cloneErr = createServiceError(details.message, 'CLONE_SUSPECTED', 403);
+          cloneErr.cloneDetails = details;
+          cloneErr._auditContext = {
+            accountId: accountId || clones.find((c) => c.account_id)?.account_id || undefined,
+            conflictType: details.conflictType,
+            crossAccount: details.crossAccount,
+            matchedStatuses: details.matchedStatuses,
+            matchedMachineCount: details.matchedMachineIds.length,
+            presentedInstallationId: normalizedInstallationId,
+          };
+          throw cloneErr;
         }
 
         // Seat limit check against active license / plan limits if accountId is known
@@ -195,11 +209,31 @@ export async function register(installationId, publicKeyHex, descriptor, selfSig
       }, 5);
       break;
     } catch (err) {
-      // Concurrent first-time registration for the same machine can race on unique index 23505;
-      // retrying resolves the winner cleanly as idempotent repeat registration (or CLONE_SUSPECTED).
+      // Concurrent first-time registration for the same machine (or conflicting key for same installationId)
+      // can race on unique indexes (23505); retrying resolves the winner cleanly as idempotent repeat or CLONE_SUSPECTED.
       if (err && /** @type {any} */ (err).code === '23505' && attempt < maxUniqueRetries) {
         await new Promise((resolve) => setTimeout(resolve, 15 + Math.floor(Math.random() * 25)));
         continue;
+      }
+      if (err && /** @type {any} */ (err).code === 'CLONE_SUSPECTED' && /** @type {any} */ (err)._auditContext) {
+        try {
+          const auditCtx = /** @type {any} */ (err)._auditContext;
+          await logEvent(getPool(), {
+            ...(auditCtx.accountId ? { accountId: auditCtx.accountId } : {}),
+            eventType: 'MACHINE_CLONE_DETECTED',
+            severity: 'HIGH',
+            actorType: 'SYSTEM',
+            result: 'DENIED',
+            reason: auditCtx.conflictType,
+            metadata: {
+              conflictType: auditCtx.conflictType,
+              crossAccount: auditCtx.crossAccount,
+              matchedStatuses: auditCtx.matchedStatuses,
+              matchedMachineCount: auditCtx.matchedMachineCount,
+              presentedInstallationId: auditCtx.presentedInstallationId,
+            },
+          });
+        } catch {}
       }
       throw err;
     }
