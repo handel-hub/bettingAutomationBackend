@@ -2,6 +2,7 @@
 import { withTransaction } from '../../persistence/transaction.mjs';
 import { getSessionForUpdate, renewSessionInDb, revokeSessionInDb } from './repository.mjs';
 import { logEvent } from '../audit/service.mjs';
+import { getMachineSessionPolicy } from '../../config/session-policy.mjs';
 
 /**
  * Renew an existing active session
@@ -98,11 +99,12 @@ export async function renew(sessionId, machineId, presentedGenerationState, clie
     `, [machineId, session.account_id]);
     const nextGeneration = genRes.rows[0] ? Number(genRes.rows[0].session_generation) : (Number(state.session_generation) + 1);
 
+    const machinePolicy = getMachineSessionPolicy();
     await client.query(`
       UPDATE sessions 
-      SET session_generation = $1, renew_after = now() + interval '1 hour', expires_at = now() + interval '2 hours'
-      WHERE session_id = $2
-    `, [nextGeneration, sessionId]);
+      SET session_generation = $1, last_renewed_at = now(), renew_after = $2, expires_at = $3
+      WHERE session_id = $4
+    `, [nextGeneration, machinePolicy.renewAfter, machinePolicy.expiresAt, sessionId]);
     
     // 5. Log
     await logEvent(client, {
@@ -129,6 +131,9 @@ export async function renew(sessionId, machineId, presentedGenerationState, clie
       status: 'AUTHENTICATED',
       sessionGeneration: nextGeneration,
       generation: nextGeneration,
+      sessionLifetimeMs: machinePolicy.lifetimeMs,
+      expiresAt: machinePolicy.expiresAt.toISOString(),
+      renewAfter: machinePolicy.renewAfter.toISOString(),
       capabilities,
       graceToken
     };

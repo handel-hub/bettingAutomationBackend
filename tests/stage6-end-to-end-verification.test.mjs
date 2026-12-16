@@ -271,7 +271,7 @@ test('Stage 6: Checkout Hardening, Distributed Consistency, Reconciliation & Inv
         });
         assert.strictEqual(res.status, 400);
         const body = await res.json();
-        assert.strictEqual(body.code, 'CLIENT_AMOUNT_FORBIDDEN');
+        assert.strictEqual(body.error?.code, 'CLIENT_AMOUNT_FORBIDDEN');
       }
       assert.strictEqual(providerCreateCount, startCalls, 'Fail-closed rejections must NEVER call provider');
 

@@ -1,5 +1,6 @@
 // @ts-check
 import { getPool } from '../../persistence/connection.mjs';
+import { getMachineSessionPolicy } from '../../config/session-policy.mjs';
 
 /**
  * Fetch a session for renewal (locks the row)
@@ -19,13 +20,14 @@ export async function getSessionForUpdate(client, sessionId) {
  * @returns {Promise<void>}
  */
 export async function renewSessionInDb(client, sessionId) {
+  const machinePolicy = getMachineSessionPolicy();
   await client.query(`
     UPDATE sessions 
     SET last_renewed_at = now(),
-        renew_after = now() + interval '1 hour',
-        expires_at = now() + interval '2 hours'
-    WHERE session_id = $1
-  `, [sessionId]);
+        renew_after = $1,
+        expires_at = $2
+    WHERE session_id = $3
+  `, [machinePolicy.renewAfter, machinePolicy.expiresAt, sessionId]);
 }
 
 /**

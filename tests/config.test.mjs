@@ -8,6 +8,12 @@ import { FlutterwaveAdapter } from '../src/adapters/payment/flutterwave-adapter.
 
 const BASE_DB = 'postgres://user:pass@localhost:5432/db';
 const VALID_KMS = 'a_very_secure_non_default_kms_secret_over_32_chars';
+const VALID_OTP = 'a_very_secure_non_default_otp_hmac_secret_over_32_chars';
+const VALID_PROD_URLS = {
+    SITE_URL: 'https://app.handel.test',
+    CORS_ALLOWED_ORIGINS: 'https://app.handel.test',
+    OTP_HMAC_SECRET: VALID_OTP
+};
 
 test('Config schema validates required fields', () => {
     const originalEnv = { ...process.env };
@@ -113,6 +119,7 @@ test('Payment config validation enforces explicit non-placeholder secrets and ke
             DATABASE_URL: BASE_DB,
             KMS_PROVIDER: 'local',
             KMS_LOCAL_SECRET: VALID_KMS,
+            ...VALID_PROD_URLS,
             PAYMENT_PROVIDER: 'paystack',
             PAYSTACK_SECRET_KEY: 'sk_live_actual_secret_key'
         });
@@ -163,6 +170,7 @@ test('Payment config validation enforces explicit non-placeholder secrets and ke
             DATABASE_URL: BASE_DB,
             KMS_PROVIDER: 'local',
             KMS_LOCAL_SECRET: VALID_KMS,
+            ...VALID_PROD_URLS,
             PAYMENT_PROVIDER: 'flutterwave',
             FLW_SECRET_KEY: 'FLWSECK_LIVE_actual_key',
             WEBHOOK_SECRET_HASH: 'legacy_explicit_webhook_secret'

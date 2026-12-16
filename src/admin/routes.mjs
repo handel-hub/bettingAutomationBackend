@@ -25,7 +25,7 @@ router.post('/login', ipRateLimiter, authAccountRateLimiter, async (req, res, ne
   try {
     const { email, password, totpCode } = req.body;
     if (!email || !password || !totpCode) {
-      return res.status(400).json({ error: 'Missing email, password, or totpCode' });
+      return res.status(400).json({ error: { code: 'VALIDATION', message: 'Missing email, password, or totpCode' } });
     }
     const result = await adminLogin(email, password, totpCode);
     res.json(result);
@@ -40,7 +40,7 @@ export const requireAdmin = (requiredRole = 'SUPPORT') => {
     try {
       const authHeader = req.headers['authorization'];
       if (!authHeader) {
-        return res.status(401).json({ error: 'ADMIN_AUTH_REQUIRED' });
+        return res.status(401).json({ error: { code: 'ADMIN_AUTH_REQUIRED', message: 'Admin authorization required' } });
       }
       const admin = await verifyAdminSession(authHeader, requiredRole);
       // @ts-ignore

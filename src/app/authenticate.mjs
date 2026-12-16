@@ -8,6 +8,7 @@ import { findLatestByAccount } from '../domain/licensing/repository.mjs';
 import { computeCapabilities } from '../domain/authorization/service.mjs';
 import { logEvent } from '../domain/audit/service.mjs';
 import { enforceSeatLimitWithDormancyReclamation } from '../domain/machine/repository.mjs';
+import { getMachineSessionPolicy, getWebSessionPolicy } from '../config/session-policy.mjs';
 
 
 // Pre-computed fixed Argon2id hash to ensure constant-time verification when account is not found (defeats timing oracles)
@@ -81,6 +82,7 @@ export async function authenticate(email, password, machineId, protocolVersion, 
     let authRecordId = null;
     let isPartial = false;
     let sessionGeneration = 1;
+    let issuedSessionPolicy = null;
     
     // 2. Resolve machine if provided
     let actualMachineId = null;
@@ -177,12 +179,14 @@ export async function authenticate(email, password, machineId, protocolVersion, 
           RETURNING session_id
         `, [actualMachineId]);
         
-        // 5. Create new session
+        // 5. Create new session using authoritative machine session lifetime policy
+        const machinePolicy = getMachineSessionPolicy();
+        issuedSessionPolicy = machinePolicy;
         const insertSessionRes = await client.query(`
           INSERT INTO sessions (account_id, machine_id, status, session_generation, renew_after, expires_at, session_protocol_version)
-          VALUES ($1, $2, 'AUTHENTICATED', $3, now() + interval '1 hour', now() + interval '2 hours', $4)
+          VALUES ($1, $2, 'AUTHENTICATED', $3, $4, $5, $6)
           RETURNING session_id
-        `, [account.account_id, actualMachineId, sessionGeneration, protocolVersion]);
+        `, [account.account_id, actualMachineId, sessionGeneration, machinePolicy.renewAfter, machinePolicy.expiresAt, protocolVersion]);
         sessionId = insertSessionRes.rows[0].session_id;
         
         // 6. Compute capabilities and create authorization record
@@ -193,9 +197,9 @@ export async function authenticate(email, password, machineId, protocolVersion, 
         const authStatus = license ? 'VALID' : 'REVOKED';
         const authInsertRes = await client.query(`
           INSERT INTO authorizations (session_id, account_id, license_id, status, capability_set, observed_license_revision, expires_at)
-          VALUES ($1, $2, $3, $4, $5, $6, now() + interval '2 hours')
+          VALUES ($1, $2, $3, $4, $5, $6, $7)
           RETURNING authorization_id
-        `, [sessionId, account.account_id, latestLicense ? latestLicense.license_id : null, authStatus, JSON.stringify(capabilities), latestLicense ? latestLicense.license_revision : 1]);
+        `, [sessionId, account.account_id, latestLicense ? latestLicense.license_id : null, authStatus, JSON.stringify(capabilities), latestLicense ? latestLicense.license_revision : 1, machinePolicy.expiresAt]);
         authRecordId = authInsertRes.rows[0].authorization_id;
         
         if (!license && latestLicense) {
@@ -224,9 +228,8 @@ export async function authenticate(email, password, machineId, protocolVersion, 
     } else {
       // No machine ID provided -> persist a WEB session in PostgreSQL (INT-001)
       isPartial = false;
-      const sessionLifetimeMs = Number(process.env.SESSION_LIFETIME_MS || 24 * 60 * 60 * 1000);
-      const renewAfter = new Date(Date.now() + Math.floor(sessionLifetimeMs / 2));
-      const expiresAt = new Date(Date.now() + sessionLifetimeMs);
+      const webPolicy = getWebSessionPolicy();
+      issuedSessionPolicy = webPolicy;
       const webSessRes = await client.query(`
         INSERT INTO sessions (
           account_id, machine_id, session_type, status,
@@ -234,7 +237,7 @@ export async function authenticate(email, password, machineId, protocolVersion, 
         )
         VALUES ($1, NULL, 'WEB', 'AUTHENTICATED', 1, $2, $3)
         RETURNING session_id
-      `, [account.account_id, renewAfter, expiresAt]);
+      `, [account.account_id, webPolicy.renewAfter, webPolicy.expiresAt]);
       sessionId = webSessRes.rows[0].session_id;
     }
     
@@ -280,7 +283,13 @@ export async function authenticate(email, password, machineId, protocolVersion, 
       sessionId,
       accountId: account.account_id,
       status: isPartial ? 'PARTIAL' : 'AUTHENTICATED',
+      sessionType: issuedSessionPolicy?.sessionType || (isPartial ? 'PARTIAL' : 'MACHINE'),
       sessionGeneration,
+      ...(issuedSessionPolicy ? {
+        sessionLifetimeMs: issuedSessionPolicy.lifetimeMs,
+        expiresAt: issuedSessionPolicy.expiresAt.toISOString(),
+        renewAfter: issuedSessionPolicy.renewAfter.toISOString(),
+      } : {}),
       nonceValidated: true,
       license: signedLicense,
       capabilities,

@@ -4,6 +4,7 @@ import { authenticate } from '../../app/authenticate.mjs';
 import { buildEnvelope } from '../../protocol/envelope.mjs';
 import { ipRateLimiter, authAccountRateLimiter } from '../middleware/rate-limiter.mjs';
 import { operatorAuth } from '../middleware/operator-auth.mjs';
+import { getWebSessionPolicy } from '../../config/session-policy.mjs';
 
 const router = Router();
 
@@ -13,8 +14,9 @@ router.post('/init', ipRateLimiter, authAccountRateLimiter, async (req, res, nex
     const { email, password, machineId, protocolVersion, clientNonce } = payload;
     
     if (!email || !password) {
-      const err = new Error('Missing credentials');
+      const err = /** @type {any} */ (new Error('Missing credentials'));
       err.status = 400;
+      err.code = 'VALIDATION';
       throw err;
     }
     
@@ -178,14 +180,12 @@ router.post('/verify-email/confirm', ipRateLimiter, authAccountRateLimiter, asyn
       [accountId]
     );
 
-    const sessionLifetimeMs = Number(process.env.SESSION_LIFETIME_MS || 24 * 60 * 60 * 1000);
-    const renewAfter = new Date(Date.now() + Math.floor(sessionLifetimeMs / 2));
-    const expiresAt = new Date(Date.now() + sessionLifetimeMs);
+    const webPolicy = getWebSessionPolicy();
     const sessRes = await pool.query(
       `INSERT INTO sessions (account_id, machine_id, session_type, status, session_generation, renew_after, expires_at)
        VALUES ($1, NULL, 'WEB', 'AUTHENTICATED', 1, $2, $3)
        RETURNING session_id`,
-      [accountId, renewAfter, expiresAt]
+      [accountId, webPolicy.renewAfter, webPolicy.expiresAt]
     );
 
     const accountRow = accUpdate.rows[0];
@@ -193,6 +193,10 @@ router.post('/verify-email/confirm', ipRateLimiter, authAccountRateLimiter, asyn
       verified: true,
       accountId,
       sessionId: sessRes.rows[0].session_id,
+      sessionType: webPolicy.sessionType,
+      sessionLifetimeMs: webPolicy.lifetimeMs,
+      expiresAt: webPolicy.expiresAt.toISOString(),
+      renewAfter: webPolicy.renewAfter.toISOString(),
       user: {
         id: accountId,
         name: settingsRes.rows[0]?.name || accountRow?.email?.split('@')[0] || 'User',

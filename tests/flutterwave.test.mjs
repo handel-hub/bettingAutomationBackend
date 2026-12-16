@@ -127,7 +127,7 @@ test('Flutterwave v3 Payment Gateway Test Suite', async (t) => {
     });
     assert.strictEqual(unauthRes.status, 400);
     const unauthData = await unauthRes.json();
-    assert.strictEqual(unauthData.error, 'Invalid signature');
+    assert.strictEqual(unauthData.error?.code, 'INVALID_SIGNATURE');
 
     // 4b. Reject request with invalid verif-hash
     const invalidRes = await fetch(`${BASE_URL}/api/v1/payments/webhook`, {

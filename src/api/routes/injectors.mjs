@@ -63,7 +63,7 @@ router.post('/admin/releases', async (req, res, next) => {
     return res.status(201).json({ release: created });
   } catch (err) {
     if (err instanceof z.ZodError) {
-      return res.status(400).json({ error: { code: 'VALIDATION_ERROR', issues: err.issues } });
+      return res.status(400).json({ error: { code: 'VALIDATION_ERROR', message: 'Invalid injector payload', issues: err.issues } });
     }
     return next(err);
   }

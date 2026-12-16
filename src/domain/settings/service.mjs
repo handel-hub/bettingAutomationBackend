@@ -120,7 +120,12 @@ export async function processSettingsIntent(accountId, intent, context = {}) {
 
     case 'CHANGE_EMAIL': {
       const rawEmail = payload?.email;
-      if (!rawEmail || typeof rawEmail !== 'string') throw new Error('Email is required');
+      if (!rawEmail || typeof rawEmail !== 'string') {
+        const err = /** @type {any} */ (new Error('Email is required'));
+        err.status = 400;
+        err.code = 'VALIDATION';
+        throw err;
+      }
       const normalizedEmail = rawEmail.trim().toLowerCase();
       const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
       if (!EMAIL_REGEX.test(normalizedEmail)) {

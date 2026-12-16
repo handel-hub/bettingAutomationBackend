@@ -107,28 +107,44 @@ async function handleCheckout(req, res, next) {
     const idempotencyKey = req.headers['idempotency-key'] || req.body?.idempotencyKey;
     if (!idempotencyKey) {
       return res.status(400).json({
-        code: 'BE_VALIDATION_MISSING_IDEMPOTENCY_KEY',
-        error: 'Missing required Idempotency-Key header for checkout request'
+        error: {
+          code: 'BE_VALIDATION_MISSING_IDEMPOTENCY_KEY',
+          message: 'Missing required Idempotency-Key header for checkout request'
+        }
       });
     }
     const { planId, planName, billingInterval = 'monthly', returnUrl, amount, amountMinor } = req.body || {};
     if (amount !== undefined || amountMinor !== undefined) {
       return res.status(400).json({
-        code: 'CLIENT_AMOUNT_FORBIDDEN',
-        error: 'Client-supplied checkout amount is not permitted'
+        error: {
+          code: 'CLIENT_AMOUNT_FORBIDDEN',
+          message: 'Client-supplied checkout amount is not permitted'
+        }
       });
     }
     const targetPlanId = (planId || planName || 'pro').toLowerCase();
     const interval = (billingInterval || 'monthly').toLowerCase();
 
-    const effectiveReturnUrl = returnUrl || 'http://localhost:3000/workspace/billing';
+    const configuredSiteUrl = typeof process.env.SITE_URL === 'string' ? process.env.SITE_URL.trim().replace(/\/+$/, '') : '';
+    const fallbackReturnUrl = configuredSiteUrl
+      ? `${configuredSiteUrl}/checkout/success`
+      : (process.env.NODE_ENV === 'production' ? '' : 'http://localhost:3000/workspace/billing');
+    const effectiveReturnUrl = returnUrl || fallbackReturnUrl;
+    if (!effectiveReturnUrl) {
+      return res.status(400).json({
+        error: {
+          code: 'INVALID_RETURN_URL',
+          message: 'returnUrl is required when SITE_URL is not configured'
+        }
+      });
+    }
     try {
       const parsedReturnUrl = new URL(String(effectiveReturnUrl));
       if (parsedReturnUrl.protocol !== 'http:' && parsedReturnUrl.protocol !== 'https:') {
-        return res.status(400).json({ code: 'INVALID_RETURN_URL', error: 'returnUrl must use http or https protocol' });
+        return res.status(400).json({ error: { code: 'INVALID_RETURN_URL', message: 'returnUrl must use http or https protocol' } });
       }
     } catch {
-      return res.status(400).json({ code: 'INVALID_RETURN_URL', error: 'Invalid returnUrl format' });
+      return res.status(400).json({ error: { code: 'INVALID_RETURN_URL', message: 'Invalid returnUrl format' } });
     }
 
     const result = await createCheckoutSnapshot({
@@ -169,7 +185,7 @@ async function handleVerify(req, res, next) {
     const { reference, planId, billingInterval } = req.body || {};
 
     if (!reference) {
-      return res.status(400).json({ error: 'Missing transaction reference' });
+      return res.status(400).json({ error: { code: 'VALIDATION', message: 'Missing transaction reference' } });
     }
 
     let outcome;

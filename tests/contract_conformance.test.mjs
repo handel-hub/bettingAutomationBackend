@@ -249,7 +249,7 @@ test('Target Architecture & Contract Specification Conformance Suite', async (t)
     });
     assert.strictEqual(rejectRes.status, 400);
     const rejectData = await rejectRes.json();
-    assert.strictEqual(rejectData.code, 'BE_VALIDATION_MISSING_IDEMPOTENCY_KEY');
+    assert.strictEqual(rejectData.error?.code, 'BE_VALIDATION_MISSING_IDEMPOTENCY_KEY');
 
     // 6b. Accepts valid Idempotency-Key and returns contract payload
     const chkRes = await fetch(`${BASE_URL}/billing/checkout`, {
@@ -365,27 +365,34 @@ test('Target Architecture & Contract Specification Conformance Suite', async (t)
   });
 
   // 10. CORS Policy Enforcement
-  await t.test('10. CORS Policy: Permits allowed console origin and rejects unauthorized origins', async () => {
-    // 10a. Allowed origin permits preflight and access
-    const allowedRes = await fetch(`${BASE_URL}/platforms`, {
-      headers: {
-        ...authHeaders,
-        'Origin': 'https://console.bettingautomation.io'
-      }
-    });
-    assert.strictEqual(allowedRes.status, 200);
-    assert.strictEqual(allowedRes.headers.get('access-control-allow-origin'), 'https://console.bettingautomation.io');
+  await t.test('10. CORS Policy: Permits configured allowed origin and rejects unauthorized origins', async () => {
+    const prevAllowed = process.env.CORS_ALLOWED_ORIGINS;
+    process.env.CORS_ALLOWED_ORIGINS = 'https://console.handel.test,https://app.handel.test';
+    try {
+      // 10a. Allowed origin permits preflight and access
+      const allowedRes = await fetch(`${BASE_URL}/platforms`, {
+        headers: {
+          ...authHeaders,
+          'Origin': 'https://console.handel.test'
+        }
+      });
+      assert.strictEqual(allowedRes.status, 200);
+      assert.strictEqual(allowedRes.headers.get('access-control-allow-origin'), 'https://console.handel.test');
 
-    // 10b. Unauthorized foreign origin rejected with 403 BE_AUTH_CORS_ORIGIN_DENIED
-    const deniedRes = await fetch(`${BASE_URL}/platforms`, {
-      headers: {
-        ...authHeaders,
-        'Origin': 'https://malicious-phishing-site.com'
-      }
-    });
-    assert.strictEqual(deniedRes.status, 403);
-    const deniedData = await deniedRes.json();
-    assert.strictEqual(deniedData.error.code, 'BE_AUTH_CORS_ORIGIN_DENIED');
+      // 10b. Unauthorized foreign origin rejected with 403 BE_AUTH_CORS_ORIGIN_DENIED
+      const deniedRes = await fetch(`${BASE_URL}/platforms`, {
+        headers: {
+          ...authHeaders,
+          'Origin': 'https://malicious-phishing-site.com'
+        }
+      });
+      assert.strictEqual(deniedRes.status, 403);
+      const deniedData = await deniedRes.json();
+      assert.strictEqual(deniedData.error.code, 'BE_AUTH_CORS_ORIGIN_DENIED');
+    } finally {
+      if (prevAllowed === undefined) delete process.env.CORS_ALLOWED_ORIGINS;
+      else process.env.CORS_ALLOWED_ORIGINS = prevAllowed;
+    }
   });
 
   // 11. Security Hardening: Payment Amount Verification against Plan Pricing (Flaw 3)

@@ -208,11 +208,29 @@ export async function errorHandler(err, req, res, next) {
     }
   }
 
-  let statusCode = err.status || (matched ? matched.status : 500);
+  let statusCode = err.status || err.statusCode || (matched ? matched.status : 500);
+  if (!Number.isInteger(statusCode) || statusCode < 400 || statusCode > 599) {
+    statusCode = 500;
+  }
+
   let code = matched ? matched.code : (err.code || 'BE_SYS_INTERNAL_ERROR');
   let legacyCode = matched ? matched.legacyCode : (err.code || 'INTERNAL_ERROR');
-  let category = matched ? matched.category : 'SYSTEM';
-  let retryable = matched ? matched.retryable : false;
+  let category = matched
+    ? matched.category
+    : statusCode === 401
+      ? 'AUTHENTICATION'
+      : statusCode === 403 || statusCode === 423
+        ? 'AUTHORIZATION'
+        : statusCode === 400
+          ? 'VALIDATION'
+          : statusCode === 409
+            ? 'CONFLICT'
+            : statusCode === 402
+              ? 'PAYMENT'
+              : statusCode === 429
+                ? 'RATE_LIMIT'
+                : 'SYSTEM';
+  let retryable = matched ? matched.retryable : (statusCode >= 500 || statusCode === 429);
   let message = err.message || (matched ? matched.message : 'An internal error occurred');
 
   if (!matched) {
@@ -222,17 +240,46 @@ export async function errorHandler(err, req, res, next) {
       legacyCode = 'ACCOUNT_EXISTS';
       category = 'CONFLICT';
       retryable = false;
-      message = err.detail || 'A resource with these unique attributes already exists';
+      message = 'A resource with these unique attributes already exists';
+    } else if (err.code === '22P02') {
+      statusCode = 400;
+      code = 'BE_VAL_SCHEMA_VIOLATION';
+      legacyCode = 'INVALID_FORMAT';
+      category = 'VALIDATION';
+      retryable = false;
+      message = 'Invalid identifier or input format';
     } else if (errText.includes('UNAUTHORIZED') || statusCode === 401) {
       statusCode = 401;
-      code = 'BE_AUTH_UNAUTHORIZED';
-      legacyCode = 'UNAUTHORIZED';
+      code = err.code || 'BE_AUTH_UNAUTHORIZED';
+      legacyCode = err.code || 'UNAUTHORIZED';
       category = 'AUTHENTICATION';
+      retryable = false;
     } else if (errText.includes('CLONE_SUSPECTED')) {
       statusCode = 403;
       code = 'BE_AUTH_CLONE_SUSPECTED';
       legacyCode = 'CLONE_SUSPECTED';
       category = 'AUTHENTICATION';
+      retryable = false;
+    }
+  }
+
+  // Never expose raw DB details, internal exceptions, file paths, or stack hints on 5xx responses
+  if (statusCode >= 500) {
+    const SAFE_5XX_PREFIXES = ['PROVIDER_', 'CHECKOUT_', 'BE_SYS_', 'EMAIL_CONFIG_', 'CONFIGURATION_'];
+    const hasSafeDomainCode = typeof err.code === 'string' && SAFE_5XX_PREFIXES.some((p) => err.code.startsWith(p));
+    if (matched) {
+      message = matched.message;
+    } else if (hasSafeDomainCode && typeof err.message === 'string') {
+      message = err.message
+        .replace(/<[^>]*>/g, ' ')
+        .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [REDACTED]')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 240) || 'Service temporarily unavailable';
+    } else {
+      code = matched ? matched.code : 'BE_SYS_INTERNAL_ERROR';
+      legacyCode = matched ? matched.legacyCode : 'INTERNAL_ERROR';
+      message = statusCode === 503 ? 'Service temporarily unavailable' : 'An internal server error occurred';
     }
   }
 
@@ -253,7 +300,7 @@ export async function errorHandler(err, req, res, next) {
 
   // 5xx errors log at error level with stack trace; 4xx client errors log at warn level without noise
   if (statusCode >= 500) {
-    errLogger.error({ ...logMeta, err }, `Internal Server Error [${code}]: ${message}`);
+    errLogger.error({ ...logMeta, err }, `Internal Server Error [${code}]: ${err.message || message}`);
   } else {
     errLogger.warn(logMeta, `Client Operation Rejected [${code}]: ${message}`);
   }
@@ -266,6 +313,9 @@ export async function errorHandler(err, req, res, next) {
     message,
     category,
     retryable,
+    ...(err && typeof err === 'object' && err.fields && typeof err.fields === 'object' && !Array.isArray(err.fields)
+      ? { fields: err.fields }
+      : {}),
     timestamp: new Date().toISOString(),
     requestId: traceId
   };

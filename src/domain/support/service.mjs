@@ -123,7 +123,10 @@ export async function createTicket(accountId, data) {
   const { subject, category, message, fileIds = [] } = data;
 
   if (!subject || !message) {
-    throw new Error('Subject and message are required');
+    const err = /** @type {any} */ (new Error('Subject and message are required'));
+    err.status = 400;
+    err.code = 'VALIDATION';
+    throw err;
   }
 
   const row = await insertTicket(undefined, accountId, { subject, category, message, fileIds });

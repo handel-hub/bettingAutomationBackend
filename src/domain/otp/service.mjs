@@ -3,6 +3,7 @@ import crypto from 'crypto';
 import { getPool } from '../../persistence/connection.mjs';
 import { withTransaction } from '../../persistence/transaction.mjs';
 import { sendVerificationOtp, sendPasswordResetOtp } from '../email/service.mjs';
+import { isPlaceholderSecret } from '../../config/schema.mjs';
 
 export const OTP_PURPOSES = {
   VERIFY_EMAIL: 'VERIFY_EMAIL',
@@ -12,9 +13,23 @@ export const OTP_PURPOSES = {
 const OTP_EXPIRY_MINUTES = 10;
 const OTP_COOLDOWN_SECONDS = 60;
 const OTP_MAX_ATTEMPTS = 5;
+const DEV_ONLY_OTP_HMAC_SECRET = 'default_dev_otp_hmac_secret_32_bytes_long';
 
-function getHmacSecret() {
-  return process.env.OTP_HMAC_SECRET || 'default_dev_otp_hmac_secret_32_bytes_long';
+export function getOtpHmacSecret(env = process.env) {
+  const configured = typeof env.OTP_HMAC_SECRET === 'string' ? env.OTP_HMAC_SECRET.trim() : '';
+  const isProd = env.NODE_ENV === 'production';
+
+  if (isProd) {
+    if (!configured || configured.length < 32 || isPlaceholderSecret(configured)) {
+      throw new Error('OTP_HMAC_SECRET must be explicitly configured (>= 32 chars, non-default) in production.');
+    }
+    return configured;
+  }
+
+  if (configured) {
+    return configured;
+  }
+  return DEV_ONLY_OTP_HMAC_SECRET;
 }
 
 /**
@@ -26,7 +41,7 @@ function getHmacSecret() {
  */
 export function hashOtpCode(accountId, purpose, code) {
   return crypto
-    .createHmac('sha256', getHmacSecret())
+    .createHmac('sha256', getOtpHmacSecret())
     .update(`${purpose}:${accountId}:${code}`)
     .digest('hex');
 }

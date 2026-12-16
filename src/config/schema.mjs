@@ -1,5 +1,12 @@
 // @ts-check
 import { z } from 'zod';
+import { parseAllowedOrigins } from '../utils/cors.mjs';
+import {
+  DEFAULT_MACHINE_SESSION_LIFETIME_MS,
+  DEFAULT_WEB_SESSION_LIFETIME_MS,
+} from './session-policy.mjs';
+
+const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '[::1]']);
 
 const KNOWN_PLACEHOLDER_SECRETS = new Set([
   'default_webhook_secret',
@@ -29,14 +36,17 @@ export function isPlaceholderSecret(value) {
   if (typeof value !== 'string') return false;
   const normalized = value.trim().toLowerCase();
   if (!normalized) return true;
-  return KNOWN_PLACEHOLDER_SECRETS.has(normalized) || normalized.startsWith('default_');
+  return KNOWN_PLACEHOLDER_SECRETS.has(normalized) || normalized.startsWith('default_') || normalized.startsWith('replace_with_');
 }
 
 export const configSchema = z.object({
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
   DATABASE_URL: z.string().min(1),
   PORT: z.coerce.number().default(3001),
-  SESSION_LIFETIME_MS: z.coerce.number().min(1000).default(3600000),
+  SESSION_LIFETIME_MS: z.coerce.number().min(1000).default(DEFAULT_WEB_SESSION_LIFETIME_MS),
+  MACHINE_SESSION_LIFETIME_MS: z.coerce.number().min(60_000).default(DEFAULT_MACHINE_SESSION_LIFETIME_MS),
+  SITE_URL: z.string().optional(),
+  CORS_ALLOWED_ORIGINS: z.string().optional(),
   KEYGEN_API_KEY: z.string().min(1).default('default_keygen_key'),
   KEYGEN_BASE_URL: z.string().optional().default('http://localhost:4000/v1'),
   KEYGEN_PRODUCT_TOKEN: z.string().optional(),
@@ -68,17 +78,118 @@ export const configSchema = z.object({
   AUTO_SEED_TEST_DATA: z.enum(['true', 'false']).optional().default('false'),
   RESEND_API_KEY: z.string().min(1).optional(),
   EMAIL_FROM: z.string().min(1).optional().default('HANDEL <noreply@notification.handel.bid>'),
-  OTP_HMAC_SECRET: z.string().optional().default('default_dev_otp_hmac_secret_32_bytes_long')
+  OTP_HMAC_SECRET: z.string().optional()
 }).superRefine((val, ctx) => {
+  // OTP signing secret policy
+  if (val.NODE_ENV === 'production') {
+    if (!val.OTP_HMAC_SECRET || val.OTP_HMAC_SECRET.trim().length < 32 || isPlaceholderSecret(val.OTP_HMAC_SECRET)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['OTP_HMAC_SECRET'],
+        message: 'OTP_HMAC_SECRET must be explicitly set (>= 32 chars, non-default) in production.'
+      });
+    }
+  } else if (val.OTP_HMAC_SECRET !== undefined && val.OTP_HMAC_SECRET.trim() === '') {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['OTP_HMAC_SECRET'],
+      message: 'OTP_HMAC_SECRET cannot be blank when specified.'
+    });
+  }
+
+  // Canonical frontend SITE_URL & CORS validation
+  if (val.SITE_URL !== undefined && val.SITE_URL.trim() !== '') {
+    try {
+      const parsedSite = new URL(val.SITE_URL.trim());
+      if (parsedSite.protocol !== 'http:' && parsedSite.protocol !== 'https:') {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['SITE_URL'],
+          message: 'SITE_URL must use http:// or https:// protocol.'
+        });
+      } else if (parsedSite.username || parsedSite.password) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['SITE_URL'],
+          message: 'SITE_URL must not contain embedded credentials.'
+        });
+      } else if (val.NODE_ENV === 'production') {
+        if (parsedSite.protocol !== 'https:') {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ['SITE_URL'],
+            message: 'SITE_URL must use https:// in production.'
+          });
+        }
+        if (LOOPBACK_HOSTS.has(parsedSite.hostname.toLowerCase())) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ['SITE_URL'],
+            message: 'SITE_URL cannot reference a loopback host in production.'
+          });
+        }
+      }
+    } catch {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['SITE_URL'],
+        message: 'SITE_URL must be a valid URL.'
+      });
+    }
+  } else if (val.NODE_ENV === 'production') {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['SITE_URL'],
+      message: 'SITE_URL must be explicitly configured in production.'
+    });
+  }
+
+  const parsedCors = parseAllowedOrigins(val.CORS_ALLOWED_ORIGINS);
+  if (parsedCors.hasWildcard) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['CORS_ALLOWED_ORIGINS'],
+      message: 'CORS_ALLOWED_ORIGINS must not contain wildcards ("*") when credentials are enabled.'
+    });
+  } else if (!parsedCors.valid) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['CORS_ALLOWED_ORIGINS'],
+      message: `CORS_ALLOWED_ORIGINS contains invalid origin entries: ${parsedCors.invalidEntries.join(', ')}`
+    });
+  } else if (val.NODE_ENV === 'production') {
+    if (parsedCors.origins.length === 0) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['CORS_ALLOWED_ORIGINS'],
+        message: 'CORS_ALLOWED_ORIGINS must be explicitly configured with allowed HTTPS frontend origins in production.'
+      });
+    } else if (parsedCors.hasLoopbackOrInsecure) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['CORS_ALLOWED_ORIGINS'],
+        message: 'CORS_ALLOWED_ORIGINS cannot contain http:// or loopback origins in production.'
+      });
+    }
+  }
+
   if (val.NODE_ENV === 'production') {
     if (
       val.KMS_PROVIDER === 'local' &&
-      (!val.KMS_LOCAL_SECRET || val.KMS_LOCAL_SECRET.length < 32 || val.KMS_LOCAL_SECRET === 'default_local_dev_secret_32_bytes_long')
+      (!val.KMS_LOCAL_SECRET || val.KMS_LOCAL_SECRET.length < 32 || isPlaceholderSecret(val.KMS_LOCAL_SECRET))
     ) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
         path: ['KMS_LOCAL_SECRET'],
         message: 'KMS_LOCAL_SECRET must be explicitly set (>= 32 chars, non-default) in production.'
+      });
+    }
+
+    if (val.ALLOW_TEST_PROVISIONING === 'true' || val.AUTO_SEED_TEST_DATA === 'true') {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['ALLOW_TEST_PROVISIONING'],
+        message: 'Test provisioning and auto-seed flags must not be enabled in production.'
       });
     }
   }
@@ -127,7 +238,6 @@ export const configSchema = z.object({
           });
         }
       } else {
-        // NODE_ENV=test without ALLOW_TEST_PAYMENT_STUB=true: require either PAYSTACK_SECRET_KEY or PAYMENT_WEBHOOK_SECRET
         const hasPaystackKey = Boolean(val.PAYSTACK_SECRET_KEY && val.PAYSTACK_SECRET_KEY.startsWith('sk_') && !isPlaceholderSecret(val.PAYSTACK_SECRET_KEY));
         const hasWebhookSecret = Boolean(val.PAYMENT_WEBHOOK_SECRET && !isPlaceholderSecret(val.PAYMENT_WEBHOOK_SECRET));
         if (!hasPaystackKey && !hasWebhookSecret) {
@@ -141,7 +251,6 @@ export const configSchema = z.object({
     }
 
     if (val.PAYMENT_PROVIDER === 'flutterwave') {
-      // Encryption key (FLW_ENCRYPTION_KEY) is strictly separate and never satisfies webhook verification.
       const webhookHashCandidate =
         val.FLW_WEBHOOK_SECRET_HASH ||
         val.WEBHOOK_SECRET_HASH ||
@@ -173,4 +282,3 @@ export const configSchema = z.object({
 /**
  * @typedef {z.infer<typeof configSchema>} Config
  */
-

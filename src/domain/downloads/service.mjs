@@ -67,7 +67,19 @@ export async function issueConsumerDownloadGrant({ accountId, appSlug, platform,
 }
 
 export async function emailConsumerDownloadLink({ appSlug, platform, email, siteUrl }) {
-  const downloadPageUrl = `${(siteUrl || 'https://handel.ng').replace(/\/+$/, '')}/download/${encodeURIComponent(appSlug)}?platform=${encodeURIComponent(platform)}`;
+  const configuredSiteUrl = (siteUrl || process.env.SITE_URL || '').trim();
+  let effectiveSiteUrl = configuredSiteUrl;
+  if (!effectiveSiteUrl) {
+    if (process.env.NODE_ENV === 'production') {
+      const err = /** @type {any} */ (new Error('SITE_URL must be configured in production to generate download links'));
+      err.status = 500;
+      err.code = 'CONFIGURATION_ERROR';
+      throw err;
+    }
+    effectiveSiteUrl = 'http://localhost:3000';
+  }
+  const parsed = new URL(effectiveSiteUrl);
+  const downloadPageUrl = `${parsed.origin}${parsed.pathname.replace(/\/+$/, '')}/download/${encodeURIComponent(appSlug)}?platform=${encodeURIComponent(platform)}`;
   await sendEmail({
     to: email,
     subject: `Your ${appSlug} download link (${platform})`,

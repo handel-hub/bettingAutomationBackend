@@ -14,7 +14,7 @@ router.get('/', operatorAuth, async (req, res, next) => {
     // @ts-ignore
     const accountId = req.accountId;
     if (!accountId) {
-      return res.status(401).json({ error: 'UNAUTHORIZED', message: 'Authentication required' });
+      return res.status(401).json({ error: { code: 'UNAUTHORIZED', message: 'Authentication required' } });
     }
     const machines = await listMachinesByAccount(null, accountId);
     res.json({ machines });
@@ -29,7 +29,7 @@ router.delete('/:machineId', operatorAuth, async (req, res, next) => {
     // @ts-ignore
     const accountId = req.accountId;
     if (!accountId) {
-      return res.status(401).json({ error: 'UNAUTHORIZED', message: 'Authentication required' });
+      return res.status(401).json({ error: { code: 'UNAUTHORIZED', message: 'Authentication required' } });
     }
     const { machineId } = req.params;
     await revokeMachine(null, machineId, accountId);
@@ -50,7 +50,9 @@ router.post('/register', ipRateLimiter, async (req, res, next) => {
     const sessionId = payload.sessionId || req.headers['x-session-id'] || bearerSession || null;
     
     if (!installationId || !publicKeyHex || !selfSignature) {
-      return res.status(400).json({ error: 'Missing installationId, publicKeyHex, or selfSignature' });
+      return res.status(400).json({
+        error: { code: 'VALIDATION', message: 'Missing installationId, publicKeyHex, or selfSignature' }
+      });
     }
 
     const machine = await register(installationId, publicKeyHex, descriptor, selfSignature, sessionId);
