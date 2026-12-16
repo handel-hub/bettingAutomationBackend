@@ -3,6 +3,8 @@ import express from 'express';
 import helmet from 'helmet';
 import cors from 'cors';
 import http from 'http';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { performance } from 'node:perf_hooks';
 import { loadConfig } from './config/index.mjs';
 import { errorHandler } from './api/middleware/error-handler.mjs';
@@ -205,7 +207,7 @@ app.get('/metrics', async (req, res, next) => {
 app.use(errorHandler);
 
 const config = loadConfig();
-const port = config.PORT || 3001;
+const port = config.PORT ?? 3001;
 
 const kmsAdapter = getKmsAdapter();
 initializePaymentAdapter(config.PAYMENT_PROVIDER, config);
@@ -250,26 +252,103 @@ export async function gracefulShutdown(signal = 'SIGTERM') {
     sysLogger.error({ event: 'shutdown_db_error', err }, 'Error closing database pool');
   }
 
+  startPromise = null;
   sysLogger.info({ event: 'shutdown_completed' }, 'Graceful shutdown completed successfully');
 }
 
-// Only register signal handlers if running directly in node process
-if (process.argv[1] && process.argv[1].endsWith('server.mjs')) {
+/** @type {Promise<http.Server> | null} */
+let startPromise = null;
+let signalHandlersRegistered = false;
+
+function registerSignalHandlers() {
+  if (signalHandlersRegistered) return;
+  signalHandlersRegistered = true;
   process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
   process.on('SIGINT', () => gracefulShutdown('SIGINT'));
+}
 
-  httpServer.listen(port, async () => {
-    const publicKeyHex = await kmsAdapter.initialize();
-    sysLogger.info({ event: 'server_started', port, env: config.NODE_ENV, publicKeyHex }, `Backend server listening on port ${port}`);
-    
-    // Only auto-bootstrap test accounts if explicitly requested via AUTO_SEED_TEST_DATA=true
-    if (config.NODE_ENV !== 'production' && config.AUTO_SEED_TEST_DATA === 'true') {
-      await bootstrapDevAccounts();
+/**
+ * Starts the HTTP server and initializes KMS, outbox worker, and background jobs.
+ * Idempotent: concurrent or repeated calls return the active startup promise.
+ * @param {Object} [deps]
+ * @param {number} [deps.listenPort]
+ * @param {http.Server} [deps.server]
+ * @param {{ initialize: () => Promise<string> }} [deps.kms]
+ * @param {() => void} [deps.initWorker]
+ * @param {() => void} [deps.initJobs]
+ * @param {() => Promise<unknown>} [deps.bootstrap]
+ * @param {import('./config/schema.mjs').Config} [deps.appConfig]
+ * @returns {Promise<http.Server>}
+ */
+export function startServer(deps = {}) {
+  if (startPromise) {
+    return startPromise;
+  }
+
+  const listenPort = deps.listenPort ?? port;
+  const server = deps.server ?? httpServer;
+  const kms = deps.kms ?? kmsAdapter;
+  const initWorker = deps.initWorker ?? startWorker;
+  const initJobs = deps.initJobs ?? initializeJobs;
+  const bootstrap = deps.bootstrap ?? bootstrapDevAccounts;
+  const appConfig = deps.appConfig ?? config;
+
+  registerSignalHandlers();
+
+  startPromise = new Promise((resolve, reject) => {
+    const onListenError = (err) => {
+      startPromise = null;
+      reject(err);
+    };
+
+    server.once('error', onListenError);
+
+    const onListening = async () => {
+      server.removeListener('error', onListenError);
+      try {
+        const publicKeyHex = await kms.initialize();
+        sysLogger.info(
+          { event: 'server_started', port: listenPort, env: appConfig.NODE_ENV, publicKeyHex },
+          `Backend server listening on port ${listenPort}`
+        );
+
+        // Only auto-bootstrap test accounts if explicitly requested via AUTO_SEED_TEST_DATA=true
+        if (appConfig.NODE_ENV !== 'production' && appConfig.AUTO_SEED_TEST_DATA === 'true') {
+          await bootstrap();
+        }
+
+        // Start background processes
+        initWorker();
+        initJobs();
+        resolve(server);
+      } catch (err) {
+        startPromise = null;
+        if (server.listening && typeof server.close === 'function') {
+          await new Promise((res) => server.close(() => res(null)));
+        }
+        reject(err);
+      }
+    };
+
+    if (server.listening) {
+      onListening();
+    } else {
+      server.listen(listenPort, onListening);
     }
+  });
 
-    // Start background processes
-    startWorker();
-    initializeJobs();
+  return startPromise;
+}
+
+const currentFilePath = fileURLToPath(import.meta.url);
+const isDirectExecution = Boolean(
+  process.argv[1] && path.resolve(process.argv[1]) === currentFilePath
+);
+
+if (isDirectExecution) {
+  startServer().catch((err) => {
+    sysLogger.error({ event: 'server_startup_failed', err }, `Fatal server startup error: ${err?.message || err}`);
+    process.exit(1);
   });
 }
 
