@@ -117,18 +117,11 @@ export class FlutterwaveAdapter {
       throw new Error(`Fail-closed pricing violation: Unable to resolve valid checkout price for plan "${planId}"`);
     }
 
-    // Defense-in-depth: Cloudflare WAF on api.flutterwave.com flags raw IP literals (127.0.0.1) as SSRF.
-    // Normalize loopback IP literals to 'localhost' while leaving public domains untouched.
-    let sanitizedReturnUrl = returnUrl;
-    if (typeof sanitizedReturnUrl === 'string' && sanitizedReturnUrl.includes('127.0.0.1')) {
-      sanitizedReturnUrl = sanitizedReturnUrl.replace('127.0.0.1', 'localhost');
-    }
-
     const payload = {
       tx_ref: txRef,
       amount,
       currency,
-      redirect_url: sanitizedReturnUrl,
+      redirect_url: returnUrl,
       meta: {
         account_id: accountId,
         plan_id: planId,

@@ -491,15 +491,10 @@ export function initializePaymentAdapter(providerOrSecretKey, options = {}) {
             throw new Error(`Fail-closed pricing violation: Paystack adapter requires positive integer extra.amountMinor for plan "${planId}"`);
           }
 
-          let sanitizedReturnUrl = returnUrl;
-          if (typeof sanitizedReturnUrl === 'string' && sanitizedReturnUrl.includes('127.0.0.1')) {
-            sanitizedReturnUrl = sanitizedReturnUrl.replace('127.0.0.1', 'localhost');
-          }
-
           const initPayload = {
             email,
             amount,
-            callback_url: sanitizedReturnUrl,
+            callback_url: returnUrl,
             ...(extra?.reference ? { reference: String(extra.reference) } : {}),
             ...(extra?.currency ? { currency: String(extra.currency).toUpperCase() } : {}),
             metadata: {

@@ -1,5 +1,6 @@
 // @ts-check
 import { Router } from 'express';
+import { validateCheckoutReturnUrl } from '../../domain/payment/return-url.mjs';
 import { operatorAuth } from '../middleware/operator-auth.mjs';
 import { createCheckoutSnapshot } from '../../domain/payment/service.mjs';
 import { handleWebhook, deriveWebhookEventIdentity } from '../../domain/payment/webhook-handler.mjs';
@@ -65,20 +66,16 @@ router.post('/checkout', operatorAuth, async (req, res, next) => {
         error: { code: 'INVALID_RETURN_URL', message: 'returnUrl is required when SITE_URL is not configured' }
       });
     }
-    try {
-      const parsedReturnUrl = new URL(String(effectiveReturnUrl));
-      if (parsedReturnUrl.protocol !== 'http:' && parsedReturnUrl.protocol !== 'https:') {
-        return res.status(400).json({ error: { code: 'INVALID_RETURN_URL', message: 'returnUrl must use http or https protocol' } });
-      }
-    } catch {
-      return res.status(400).json({ error: { code: 'INVALID_RETURN_URL', message: 'Invalid returnUrl format' } });
+    const validatedReturn = validateCheckoutReturnUrl(effectiveReturnUrl);
+    if (!validatedReturn.ok) {
+      return res.status(400).json({ error: { code: 'INVALID_RETURN_URL', message: validatedReturn.message } });
     }
 
     const result = await createCheckoutSnapshot({
       accountId,
       planId: String(targetPlanId),
       billingInterval: String(billingInterval || 'monthly'),
-      returnUrl: effectiveReturnUrl,
+      returnUrl: validatedReturn.url,
       idempotencyKey: idempotencyKey.toString()
     });
 
