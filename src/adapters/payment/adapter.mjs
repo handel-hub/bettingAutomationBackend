@@ -118,7 +118,37 @@ export async function verifyPaystackTransaction(transactionIdOrRef, options) {
   if (!res.ok) {
     const errText = await res.text();
     const contentType = res.headers?.get ? (res.headers.get('content-type') || '') : '';
-    throw new Error(formatPaystackHttpError(errText, contentType, res.headers, res.status));
+    const errMsg = formatPaystackHttpError(errText, contentType, res.headers, res.status);
+    const raw = String(errText || '').trim();
+    let parsed = null;
+    let providerMessage = '';
+    if (!contentType.includes('text/html') && !raw.startsWith('<')) {
+      try {
+        parsed = JSON.parse(raw);
+        if (parsed && typeof parsed.message === 'string') {
+          providerMessage = parsed.message.trim();
+        }
+      } catch {
+        // Not JSON
+      }
+    }
+    const isNotFoundMsg = /transaction reference not found|no transaction was found|transaction not found|reference not found/i.test(providerMessage);
+    const isJsonNotFound = Boolean(
+      parsed &&
+      typeof parsed === 'object' &&
+      (res.status === 404 || (res.status === 400 && isNotFoundMsg)) &&
+      (isNotFoundMsg || (res.status === 404 && !/route|endpoint|cannot get/i.test(providerMessage)))
+    );
+    const err = new Error(errMsg);
+    // @ts-ignore
+    err.httpStatus = res.status;
+    // @ts-ignore
+    err.provider = 'paystack';
+    // @ts-ignore
+    err.providerNotFound = isJsonNotFound;
+    // @ts-ignore
+    err.providerMessage = providerMessage || errMsg;
+    throw err;
   }
 
   let body;

@@ -222,8 +222,10 @@ async function handleVerify(req, res, next) {
       } else if (outcome.code === 'PAYMENT_AMOUNT_MISMATCH') {
         httpStatus = 402;
       } else if (
+        outcome.code === 'CHECKOUT_NOT_COMPLETED' ||
         outcome.code === 'DUPLICATE_CHECKOUT_PAYMENT' ||
         outcome.code === 'PROVIDER_TX_ID_MISMATCH' ||
+        outcome.code === 'PROVIDER_TX_COLLISION' ||
         outcome.code === 'NO_CHECKOUT_ASSOCIATION' ||
         outcome.code === 'CURRENCY_MISMATCH' ||
         outcome.code === 'INACTIVE_PLAN'
@@ -233,6 +235,7 @@ async function handleVerify(req, res, next) {
       return res.status(httpStatus).json({
         verified: false,
         ...(outcome.pending ? { pending: true } : {}),
+        ...(outcome.checkoutNotCompleted ? { checkoutNotCompleted: true } : {}),
         ...(outcome.code ? { code: outcome.code } : {}),
         ...(outcome.requiresReview ? { requiresReview: true } : {}),
         error: outcome.error || 'Payment transaction was not successful or has not been completed',

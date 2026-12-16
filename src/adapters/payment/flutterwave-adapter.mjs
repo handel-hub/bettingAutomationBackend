@@ -321,7 +321,38 @@ export class FlutterwaveAdapter {
 
     if (!res.ok) {
       const errText = await res.text();
-      throw new Error(`Flutterwave verify API error HTTP_${res.status}: ${errText}`);
+      const contentType = res.headers?.get ? (res.headers.get('content-type') || '') : '';
+      const raw = String(errText || '').trim();
+      let parsed = null;
+      let providerMessage = '';
+      if (!contentType.includes('text/html') && !raw.startsWith('<')) {
+        try {
+          parsed = JSON.parse(raw);
+          if (parsed && typeof parsed.message === 'string') {
+            providerMessage = parsed.message.trim();
+          }
+        } catch {
+          providerMessage = raw.replace(/[\r\n\t]+/g, ' ').slice(0, 200);
+        }
+      }
+      const isNotFoundMessage = /no transaction was found|transaction not found|tx_ref not found|reference not found|no matching transaction/i.test(providerMessage);
+      const isJsonNotFound = Boolean(
+        parsed &&
+        typeof parsed === 'object' &&
+        (res.status === 404 || (res.status === 400 && isNotFoundMessage)) &&
+        (isNotFoundMessage || (res.status === 404 && !/route|endpoint|cannot get/i.test(providerMessage)))
+      );
+      const safeDetail = providerMessage || (raw.startsWith('<') ? 'Upstream edge HTML error response' : raw.slice(0, 200));
+      const err = new Error(`Flutterwave verify API error HTTP_${res.status}: ${safeDetail}`);
+      // @ts-ignore
+      err.httpStatus = res.status;
+      // @ts-ignore
+      err.provider = 'flutterwave';
+      // @ts-ignore
+      err.providerNotFound = isJsonNotFound;
+      // @ts-ignore
+      err.providerMessage = safeDetail;
+      throw err;
     }
 
     return res.json();

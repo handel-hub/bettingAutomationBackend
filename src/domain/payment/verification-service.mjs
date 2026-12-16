@@ -10,9 +10,12 @@ import {
   findSubscriptionForRenewal,
   upsertPaymentTransaction,
   upsertPaymentReviewCase,
-  updateCheckoutSessionState
+  updateCheckoutSessionState,
+  PaymentTransactionCollisionError,
+  detectPaymentCollisionReasons
 } from './transaction-repository.mjs';
 import { redeemPayment, emitPostCommitEntitlementEvents } from './redemption-service.mjs';
+import { logEvent } from '../audit/service.mjs';
 
 const verifyLogger = rootLogger.child({ component: 'PaymentVerification' });
 
@@ -257,7 +260,11 @@ export async function verifyAndRecordPayment({
       const redeemedPay = await findRedeemedPaymentForCheckout(pool, preSess.session_id, null);
       if (redeemedPay) {
         const settledOutcome = await withTransaction('READ COMMITTED', async (client) => {
-          const redemption = await redeemPayment(client, { paymentId: redeemedPay.payment_id });
+          const redemption = await redeemPayment(client, {
+            paymentId: redeemedPay.payment_id,
+            expectedAccountId: preSess.account_id,
+            expectedCheckoutSessionId: preSess.session_id
+          });
           const reviewRes = await client.query(
             `SELECT 1 FROM payment_review_cases WHERE payment_id = $1 LIMIT 1`,
             [redeemedPay.payment_id]
@@ -346,6 +353,51 @@ export async function verifyAndRecordPayment({
   try {
     rawTx = await provider.verifyTransaction(lookupKey);
   } catch (providerErr) {
+    const msgStr = String(providerErr?.message || '');
+    const httpStatus = Number(providerErr?.httpStatus || 0);
+    const isExplicitNotFound = Boolean(
+      providerErr?.providerNotFound === true ||
+      (
+        (httpStatus === 400 || httpStatus === 404 || /HTTP_(?:400|404)\b/i.test(msgStr)) &&
+        /no transaction was found|transaction not found|transaction reference not found|tx_ref not found|reference not found|no matching transaction/i.test(msgStr) &&
+        !/<html|firewall|edge gateway|authorization key|invalid secret/i.test(msgStr)
+      )
+    );
+
+    if (
+      isExplicitNotFound &&
+      preSess &&
+      ['INITIALIZING', 'INIT_AMBIGUOUS', 'REQUIRES_ACTION'].includes(preSess.status)
+    ) {
+      verifyLogger.info({
+        event: 'checkout_verification_no_provider_transaction',
+        provider: effectiveProviderName,
+        checkoutSessionId: preSess.session_id,
+        reference: preSess.reference
+      }, 'Provider reported no transaction found for uncompleted checkout session');
+      return {
+        verified: false,
+        pending: false,
+        checkoutNotCompleted: true,
+        code: 'CHECKOUT_NOT_COMPLETED',
+        error: 'No completed payment transaction was found at the provider yet. If you closed checkout before paying, no charge has been confirmed.',
+        payment: null,
+        redemption: null,
+        postCommitEvents: []
+      };
+    }
+
+    if (isExplicitNotFound && !preSess) {
+      const notFoundErr = new Error(msgStr || 'Transaction not found at payment provider');
+      // @ts-ignore
+      notFoundErr.status = 404;
+      // @ts-ignore
+      notFoundErr.code = 'PROVIDER_TRANSACTION_NOT_FOUND';
+      // @ts-ignore
+      notFoundErr.retryable = false;
+      throw notFoundErr;
+    }
+
     const err = new Error(providerErr?.message || 'Payment provider verification failed');
     // @ts-ignore
     err.status = 502;
@@ -378,7 +430,9 @@ export async function verifyAndRecordPayment({
   }
 
   // 2. Persist & evaluate inside database transaction
-  const txOutcome = await withTransaction('READ COMMITTED', async (client) => {
+  let txOutcome;
+  try {
+    txOutcome = await withTransaction('READ COMMITTED', async (client) => {
     const checkoutSession =
       (await findCheckoutSessionByReference(client, normalized.providerReference)) ||
       (reference && reference !== normalized.providerReference
@@ -457,6 +511,47 @@ export async function verifyAndRecordPayment({
     // Lock account row early if resolved to prevent races
     if (resolvedAccountId) {
       await client.query('SELECT account_id FROM accounts WHERE account_id = $1 FOR UPDATE', [resolvedAccountId]);
+    }
+
+    // Enforce cross-account and cross-checkout provider_tx_id isolation BEFORE any write
+    if (normalized.providerTxId) {
+      const existingTxRes = await client.query(
+        `SELECT payment_id, provider, provider_tx_id, provider_reference, checkout_session_id, account_id
+         FROM payment_transactions
+         WHERE provider = $1 AND provider_tx_id = $2
+         FOR UPDATE`,
+        [normalized.provider, String(normalized.providerTxId)]
+      );
+      if (existingTxRes.rows.length > 0) {
+        const existingTx = existingTxRes.rows[0];
+        const collisionReasons = detectPaymentCollisionReasons(existingTx, {
+          accountId: resolvedAccountId,
+          checkoutSessionId: checkoutSession?.session_id || null,
+          providerReference: normalized.providerReference
+        });
+        if (callerAccountId && existingTx.account_id && existingTx.account_id !== callerAccountId) {
+          if (!collisionReasons.includes('CALLER_ACCOUNT_MISMATCH')) {
+            collisionReasons.push('CALLER_ACCOUNT_MISMATCH');
+          }
+        }
+        if (collisionReasons.length > 0) {
+          throw new PaymentTransactionCollisionError(
+            'Provider transaction ID is already associated with a different account or checkout session',
+            {
+              provider: normalized.provider,
+              providerTxId: String(normalized.providerTxId),
+              existingPaymentId: existingTx.payment_id,
+              existingAccountId: existingTx.account_id,
+              existingCheckoutSessionId: existingTx.checkout_session_id,
+              existingProviderReference: existingTx.provider_reference,
+              incomingAccountId: callerAccountId || resolvedAccountId || null,
+              incomingCheckoutSessionId: checkoutSession?.session_id || null,
+              incomingProviderReference: normalized.providerReference || null,
+              conflictReasons: collisionReasons
+            }
+          );
+        }
+      }
     }
 
     // Check transaction identity mismatch against checkout session
@@ -874,7 +969,9 @@ export async function verifyAndRecordPayment({
       paymentId: paymentRow.payment_id,
       providerSubId: normalized.providerSubId,
       receiptUrl: normalized.receiptUrl,
-      taxRate
+      taxRate,
+      expectedAccountId: checkoutSession?.account_id || resolvedAccountId || callerAccountId || null,
+      expectedCheckoutSessionId: checkoutSession?.session_id || null
     });
 
     const refreshedPay = await client.query('SELECT * FROM payment_transactions WHERE payment_id = $1', [paymentRow.payment_id]);
@@ -888,6 +985,88 @@ export async function verifyAndRecordPayment({
       postCommitEvents: redemption.postCommitEvents || []
     };
   });
+  } catch (txErr) {
+    if (txErr instanceof PaymentTransactionCollisionError || txErr?.code === 'PROVIDER_TX_COLLISION') {
+      // @ts-ignore
+      const col = txErr.collision || {};
+      const auditAccountId = callerAccountId || col.incomingAccountId || col.existingAccountId || null;
+
+      try {
+        await withTransaction('READ COMMITTED', async (auditClient) => {
+          await upsertPaymentReviewCase(auditClient, {
+            paymentId: null,
+            accountId: auditAccountId,
+            checkoutSessionId: col.incomingCheckoutSessionId || null,
+            caseType: 'PROVIDER_TX_COLLISION',
+            expectedAmountMinor: null,
+            actualAmountMinor: normalized.paidAmountMinor,
+            currency: normalized.currency,
+            details: {
+              source,
+              reason: 'Rejected colliding provider_tx_id across accounts or checkout sessions',
+              provider: normalized.provider,
+              providerTxId: normalized.providerTxId,
+              existingPaymentId: col.existingPaymentId || null,
+              existingAccountId: col.existingAccountId || null,
+              existingCheckoutSessionId: col.existingCheckoutSessionId || null,
+              existingProviderReference: col.existingProviderReference || null,
+              collidingAccountId: col.incomingAccountId || callerAccountId || null,
+              collidingCheckoutSessionId: col.incomingCheckoutSessionId || null,
+              collidingReference: col.incomingProviderReference || String(reference || ''),
+              conflictReasons: col.conflictReasons || []
+            }
+          });
+          await logEvent(auditClient, {
+            accountId: auditAccountId || undefined,
+            eventType: 'PROVIDER_TX_COLLISION',
+            severity: 'HIGH',
+            actorType: callerAccountId ? 'USER' : 'SYSTEM',
+            actorId: callerAccountId || source,
+            result: 'DENIED',
+            reason: 'Cross-account or cross-checkout provider transaction ID collision detected',
+            metadata: {
+              provider: normalized.provider,
+              providerTxId: normalized.providerTxId,
+              existingPaymentId: col.existingPaymentId || null,
+              existingAccountId: col.existingAccountId || null,
+              existingCheckoutSessionId: col.existingCheckoutSessionId || null,
+              collidingAccountId: col.incomingAccountId || callerAccountId || null,
+              collidingCheckoutSessionId: col.incomingCheckoutSessionId || null,
+              conflictReasons: col.conflictReasons || []
+            }
+          });
+        });
+      } catch (auditErr) {
+        verifyLogger.error({
+          event: 'provider_tx_collision_audit_failed',
+          errMessage: auditErr?.message
+        }, 'Failed to persist PROVIDER_TX_COLLISION review case or security event');
+      }
+
+      verifyLogger.warn({
+        event: 'provider_tx_collision_rejected',
+        provider: normalized.provider,
+        providerTxId: normalized.providerTxId,
+        existingPaymentId: col.existingPaymentId || null,
+        existingAccountId: col.existingAccountId || null,
+        collidingAccountId: col.incomingAccountId || callerAccountId || null,
+        collidingCheckoutSessionId: col.incomingCheckoutSessionId || null,
+        conflictReasons: col.conflictReasons || []
+      }, 'Rejected cross-account or cross-checkout provider transaction ID collision');
+
+      return {
+        verified: false,
+        requiresReview: true,
+        collision: true,
+        code: 'PROVIDER_TX_COLLISION',
+        error: 'Provider transaction ID is already associated with a different account or checkout session',
+        payment: null,
+        redemption: null,
+        postCommitEvents: []
+      };
+    }
+    throw txErr;
+  }
 
   // Publish WebSocket notifications strictly AFTER database COMMIT
   if (txOutcome.postCommitEvents && txOutcome.postCommitEvents.length > 0) {

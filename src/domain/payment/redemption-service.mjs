@@ -30,9 +30,19 @@ export async function emitPostCommitEntitlementEvents(events) {
  * - WebSocket broadcasts are returned in `postCommitEvents` so caller emits only after COMMIT.
  *
  * @param {import('pg').PoolClient} client
- * @param {{ paymentId: string, providerSubId?: string | null, receiptUrl?: string | null, taxRate?: number }} params
+ * @param {{ paymentId: string, providerSubId?: string | null, receiptUrl?: string | null, taxRate?: number, expectedAccountId?: string | null, expectedCheckoutSessionId?: string | null }} params
  */
-export async function redeemPayment(client, { paymentId, providerSubId = null, receiptUrl = null, taxRate = 0 }) {
+export async function redeemPayment(
+  client,
+  {
+    paymentId,
+    providerSubId = null,
+    receiptUrl = null,
+    taxRate = 0,
+    expectedAccountId = null,
+    expectedCheckoutSessionId = null
+  }
+) {
   const payRes = await client.query(
     `SELECT * FROM payment_transactions WHERE payment_id = $1 FOR UPDATE`,
     [paymentId]
@@ -47,6 +57,24 @@ export async function redeemPayment(client, { paymentId, providerSubId = null, r
   }
 
   const payment = payRes.rows[0];
+
+  if (expectedAccountId && payment.account_id !== expectedAccountId) {
+    const err = new Error('Refusing redemption: payment transaction belongs to a different account');
+    // @ts-ignore
+    err.status = 409;
+    // @ts-ignore
+    err.code = 'PROVIDER_TX_COLLISION';
+    throw err;
+  }
+
+  if (expectedCheckoutSessionId && payment.checkout_session_id && payment.checkout_session_id !== expectedCheckoutSessionId) {
+    const err = new Error('Refusing redemption: payment transaction belongs to a different checkout session');
+    // @ts-ignore
+    err.status = 409;
+    // @ts-ignore
+    err.code = 'PROVIDER_TX_COLLISION';
+    throw err;
+  }
 
   // Idempotent return if already redeemed
   if (payment.redemption_status === 'REDEEMED') {

@@ -223,26 +223,50 @@ export async function processOutboxEvent(event) {
           });
 
           if (paymentEventId) {
-            await getPool().query(
-              `UPDATE payment_events
-               SET status = 'PROCESSED',
-                   processed_at = now(),
-                   payment_id = COALESCE(payment_id, $2),
-                   checkout_session_id = COALESCE(checkout_session_id, $3),
-                   account_id = COALESCE(account_id, $4)
-               WHERE event_id = $1`,
-              [
-                paymentEventId,
-                outcome.payment?.payment_id || null,
-                outcome.payment?.checkout_session_id || null,
-                outcome.payment?.account_id || null
-              ]
-            );
+            if (outcome?.code === 'PROVIDER_TX_COLLISION') {
+              await getPool().query(
+                `UPDATE payment_events
+                 SET status = 'FAILED_PERMANENT',
+                     error_message = $2,
+                     processed_at = now()
+                 WHERE event_id = $1`,
+                [paymentEventId, outcome.error || 'PROVIDER_TX_COLLISION']
+              );
+            } else if (outcome?.code === 'CHECKOUT_NOT_COMPLETED') {
+              await getPool().query(
+                `UPDATE payment_events
+                 SET status = 'IGNORED',
+                     error_message = $2,
+                     processed_at = now()
+                 WHERE event_id = $1`,
+                [paymentEventId, outcome.error || 'CHECKOUT_NOT_COMPLETED']
+              );
+            } else {
+              await getPool().query(
+                `UPDATE payment_events
+                 SET status = 'PROCESSED',
+                     processed_at = now(),
+                     payment_id = COALESCE(payment_id, $2),
+                     checkout_session_id = COALESCE(checkout_session_id, $3),
+                     account_id = COALESCE(account_id, $4)
+                 WHERE event_id = $1`,
+                [
+                  paymentEventId,
+                  outcome.payment?.payment_id || null,
+                  outcome.payment?.checkout_session_id || null,
+                  outcome.payment?.account_id || null
+                ]
+              );
+            }
           }
           return true;
         } catch (verifyErr) {
           const errMsg = sanitizeOutboxError(verifyErr) || 'Verification failed';
-          const isNotFound = errMsg.includes('HTTP_404') || errMsg.toLowerCase().includes('not found');
+          const isNotFound =
+            verifyErr?.code === 'PROVIDER_TRANSACTION_NOT_FOUND' ||
+            verifyErr?.code === 'CHECKOUT_NOT_COMPLETED' ||
+            errMsg.includes('HTTP_404') ||
+            errMsg.toLowerCase().includes('not found');
           if (isNotFound) {
             // Provider definitively reports transaction does not exist: mark IGNORED without burning transient retries
             if (paymentEventId) {
