@@ -3,6 +3,7 @@ import crypto from 'crypto';
 import { getPool } from '../../persistence/connection.mjs';
 import { withTransaction } from '../../persistence/transaction.mjs';
 import { sha256 } from '../../crypto/hashing.mjs';
+import { logEvent } from '../audit/service.mjs';
 
 /**
  * Find machine by ID
@@ -348,66 +349,133 @@ export async function listMachinesByAccount(client, accountId) {
 }
 
 /**
- * Revoke a machine and its active sessions, authorizations, generation state, and WebSocket connections
- * @param {import('pg').PoolClient | import('pg').Pool} [client]
+ * Revoke a machine and its active sessions, authorizations, generation state, and WebSocket connections.
+ * Enforces ownership at the database level and rejects missing or foreign machines with 404 MACHINE_NOT_FOUND.
+ * Repeat deactivation on an already-revoked machine owned by the same account is idempotent.
+ * @param {import('pg').PoolClient | import('pg').Pool | null} [client]
  * @param {string} machineId
  * @param {string | null} [accountId]
- * @returns {Promise<void>}
+ * @returns {Promise<{ revoked: true, alreadyRevoked: boolean, machineId: string, status: 'REVOKED' }>}
  */
 export async function revokeMachine(client, machineId, accountId = null) {
-  const runner = client || getPool();
-  const updRes = await runner.query(`
-    UPDATE machines 
-    SET status = 'REVOKED', revoked_at = now() 
-    WHERE machine_id = $1 AND ($2::uuid IS NULL OR account_id = $2)
-    RETURNING machine_id, account_id
-  `, [machineId, accountId || null]);
-  if (updRes.rows.length === 0) {
-    return;
+  const cleanMachineId = typeof machineId === 'string' ? machineId.trim() : '';
+  if (!UUID_REGEX.test(cleanMachineId)) {
+    const err = /** @type {any} */ (new Error('Invalid machine identifier format'));
+    err.status = 400;
+    err.code = 'VALIDATION_ERROR';
+    throw err;
   }
-  const resolvedAccountId = updRes.rows[0].account_id || accountId || null;
 
-  await runner.query(`
-    UPDATE authorizations
-    SET status = 'REVOKED', updated_at = now()
-    WHERE session_id IN (SELECT session_id FROM sessions WHERE machine_id = $1)
-      AND status = 'VALID'
-  `, [machineId]);
+  const runInsideTx = async (runner) => {
+    const updRes = await runner.query(`
+      UPDATE machines 
+      SET status = 'REVOKED',
+          revoked_at = COALESCE(revoked_at, now()),
+          updated_at = now()
+      WHERE machine_id = $1
+        AND ($2::uuid IS NULL OR account_id = $2)
+        AND status != 'REVOKED'
+      RETURNING machine_id, account_id
+    `, [cleanMachineId, accountId || null]);
 
-  await runner.query(`
-    UPDATE sessions
-    SET status = 'REVOKED'
-    WHERE machine_id = $1 AND status = 'AUTHENTICATED'
-  `, [machineId]);
+    if (updRes.rows.length === 0) {
+      const ownedRes = await runner.query(`
+        SELECT machine_id, account_id, status
+        FROM machines
+        WHERE machine_id = $1
+          AND ($2::uuid IS NULL OR account_id = $2)
+        LIMIT 1
+      `, [cleanMachineId, accountId || null]);
 
-  await runner.query(`
-    UPDATE machine_session_states
-    SET session_generation = session_generation + 1,
-        machine_generation = machine_generation + 1,
-        updated_at = now()
-    WHERE machine_id = $1
-  `, [machineId]);
+      if (ownedRes.rows.length === 0) {
+        const err = /** @type {any} */ (new Error('Machine not found'));
+        err.status = 404;
+        err.code = 'MACHINE_NOT_FOUND';
+        throw err;
+      }
 
-  await runner.query(`
-    INSERT INTO outbox_events (event_type, payload, idempotency_key)
-    VALUES ('REVOCATION_NOTICE', $1, $2)
-    ON CONFLICT (idempotency_key) DO NOTHING
-  `, [
-    JSON.stringify({
-      scope: 'MACHINE',
-      targetId: machineId,
-      accountId: resolvedAccountId,
+      // Already REVOKED and owned by this account: ensure no lingering sessions/authorizations remain, idempotently
+      await runner.query(`
+        UPDATE authorizations
+        SET status = 'REVOKED', updated_at = now()
+        WHERE session_id IN (SELECT session_id FROM sessions WHERE machine_id = $1)
+          AND status = 'VALID'
+      `, [cleanMachineId]);
+
+      await runner.query(`
+        UPDATE sessions
+        SET status = 'REVOKED'
+        WHERE machine_id = $1 AND status = 'AUTHENTICATED'
+      `, [cleanMachineId]);
+
+      return { revoked: true, alreadyRevoked: true, machineId: cleanMachineId, status: /** @type {const} */ ('REVOKED') };
+    }
+
+    const resolvedAccountId = updRes.rows[0].account_id || accountId || null;
+
+    await runner.query(`
+      UPDATE authorizations
+      SET status = 'REVOKED', updated_at = now()
+      WHERE session_id IN (SELECT session_id FROM sessions WHERE machine_id = $1)
+        AND status = 'VALID'
+    `, [cleanMachineId]);
+
+    await runner.query(`
+      UPDATE sessions
+      SET status = 'REVOKED'
+      WHERE machine_id = $1 AND status = 'AUTHENTICATED'
+    `, [cleanMachineId]);
+
+    await runner.query(`
+      UPDATE machine_session_states
+      SET session_generation = session_generation + 1,
+          machine_generation = machine_generation + 1,
+          updated_at = now()
+      WHERE machine_id = $1
+    `, [cleanMachineId]);
+
+    await runner.query(`
+      INSERT INTO outbox_events (event_type, payload, idempotency_key)
+      VALUES ('REVOCATION_NOTICE', $1, $2)
+      ON CONFLICT (idempotency_key) DO NOTHING
+    `, [
+      JSON.stringify({
+        scope: 'MACHINE',
+        targetId: cleanMachineId,
+        accountId: resolvedAccountId,
+        reason: 'operator_machine_revoked'
+      }),
+      `rev-machine-${cleanMachineId}-${Date.now()}`
+    ]);
+
+    await logEvent(runner, {
+      ...(resolvedAccountId ? { accountId: resolvedAccountId } : {}),
+      machineId: cleanMachineId,
+      eventType: 'MACHINE_REVOKED',
+      severity: 'MEDIUM',
+      actorType: resolvedAccountId ? 'USER' : 'SYSTEM',
+      ...(resolvedAccountId ? { actorId: resolvedAccountId } : {}),
+      result: 'SUCCESS',
       reason: 'operator_machine_revoked'
-    }),
-    `rev-machine-${machineId}-${Date.now()}`
-  ]);
+    });
 
-  try {
-    const { closeWebSocketsForTarget } = await import('../../websocket/server.mjs');
-    closeWebSocketsForTarget({ machineId });
-  } catch {
-    // Non-fatal if WebSocket server not running
+    return { revoked: true, alreadyRevoked: false, machineId: cleanMachineId, status: /** @type {const} */ ('REVOKED') };
+  };
+
+  const result = client
+    ? await runInsideTx(client)
+    : await withTransaction('READ COMMITTED', runInsideTx);
+
+  if (!result.alreadyRevoked) {
+    try {
+      const { closeWebSocketsForTarget } = await import('../../websocket/server.mjs');
+      closeWebSocketsForTarget({ machineId: cleanMachineId });
+    } catch {
+      // Non-fatal if WebSocket server not running
+    }
   }
+
+  return result;
 }
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;

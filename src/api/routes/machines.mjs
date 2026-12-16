@@ -82,8 +82,13 @@ router.delete('/:machineId', operatorAuth, async (req, res, next) => {
       return res.status(401).json({ error: { code: 'UNAUTHORIZED', message: 'Authentication required' } });
     }
     const { machineId } = req.params;
-    await revokeMachine(null, machineId, accountId);
-    res.json({ success: true, machineId, status: 'REVOKED' });
+    const result = await revokeMachine(null, machineId, accountId);
+    res.json({
+      success: true,
+      machineId: result.machineId,
+      status: result.status,
+      alreadyRevoked: result.alreadyRevoked
+    });
   } catch (err) {
     next(err);
   }
