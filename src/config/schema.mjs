@@ -58,13 +58,8 @@ export const configSchema = z.object({
   PAYSTACK_PUBLIC_KEY: z.string().min(1).optional(),
   PAYSTACK_BASE_URL: z.string().url().optional(),
   FLW_SECRET_KEY: z.string().min(1).optional(),
-  FLW_PUBLIC_KEY: z.string().min(1).optional(),
-  FLW_ENCRYPTION_KEY: z.string().min(1).optional(),
   FLW_WEBHOOK_SECRET_HASH: z.string().min(1).optional(),
   FLW_BASE_URL: z.string().url().optional(),
-  // Deprecated legacy webhook-only aliases (never used for encryption).
-  FLW_SECRET_HASH: z.string().min(1).optional(),
-  WEBHOOK_SECRET_HASH: z.string().min(1).optional(),
   KMS_PROVIDER: z.enum(['aws', 'local']).default('local'),
   KMS_LOCAL_SECRET: z.string().optional(),
   SERVER_EPOCH_FILE: z.string().optional(),
@@ -208,10 +203,7 @@ export const configSchema = z.object({
   if (val.PAYMENT_PROVIDER !== 'stub' && !isTestStubMode) {
     const secretFields = /** @type {const} */ ([
       'PAYMENT_WEBHOOK_SECRET',
-      'WEBHOOK_SECRET_HASH',
       'FLW_WEBHOOK_SECRET_HASH',
-      'FLW_SECRET_HASH',
-      'FLW_ENCRYPTION_KEY',
       'FLW_SECRET_KEY',
       'PAYSTACK_SECRET_KEY'
     ]);
@@ -252,11 +244,7 @@ export const configSchema = z.object({
     }
 
     if (val.PAYMENT_PROVIDER === 'flutterwave') {
-      const webhookHashCandidate =
-        val.FLW_WEBHOOK_SECRET_HASH ||
-        val.WEBHOOK_SECRET_HASH ||
-        val.FLW_SECRET_HASH ||
-        val.PAYMENT_WEBHOOK_SECRET;
+      const webhookHashCandidate = val.FLW_WEBHOOK_SECRET_HASH;
       const hasValidWebhookHash = Boolean(webhookHashCandidate && !isPlaceholderSecret(webhookHashCandidate));
 
       if (isProdOrDev) {
@@ -273,7 +261,7 @@ export const configSchema = z.object({
         ctx.addIssue({
           code: z.ZodIssueCode.custom,
           path: ['FLW_WEBHOOK_SECRET_HASH'],
-          message: 'FLW_WEBHOOK_SECRET_HASH (or documented legacy webhook hash alias) must be explicitly configured when PAYMENT_PROVIDER=flutterwave.'
+          message: 'FLW_WEBHOOK_SECRET_HASH must be explicitly configured when PAYMENT_PROVIDER=flutterwave.'
         });
       }
     }

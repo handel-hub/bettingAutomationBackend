@@ -130,31 +130,19 @@ test('Payment config validation enforces explicit non-placeholder secrets and ke
             DATABASE_URL: BASE_DB,
             PAYMENT_PROVIDER: 'flutterwave',
             FLW_SECRET_KEY: 'FLWSECK_TEST_actual_secret_key',
-            FLW_WEBHOOK_SECRET_HASH: 'flw_webhook_hash_distinct_value',
-            FLW_ENCRYPTION_KEY: 'flw_encryption_key_distinct_value'
+            FLW_WEBHOOK_SECRET_HASH: 'flw_webhook_hash_distinct_value'
         });
         assert.strictEqual(flw.success, true);
     });
 
-    await t.test('FLW_ENCRYPTION_KEY and FLW_WEBHOOK_SECRET_HASH are strictly separated', () => {
-        // Having FLW_ENCRYPTION_KEY alone must NOT satisfy webhook hash validation
-        const encOnly = configSchema.safeParse({
-            NODE_ENV: 'development',
-            DATABASE_URL: BASE_DB,
-            PAYMENT_PROVIDER: 'flutterwave',
-            FLW_SECRET_KEY: 'FLWSECK_TEST_actual_secret_key',
-            FLW_ENCRYPTION_KEY: 'flw_encryption_key_only'
-        });
-        assert.strictEqual(encOnly.success, false);
-
-        // Adapter must never reinterpret FLW_SECRET_HASH as encryptionKey
+    await t.test('Flutterwave webhook hash resolution and placeholder rejection', () => {
+        // FLW_WEBHOOK_SECRET_HASH resolves webhookSecretHash
         const flwAdapter = initializePaymentAdapter('flutterwave', {
             FLW_SECRET_KEY: 'FLWSECK_TEST_actual_secret_key',
-            FLW_SECRET_HASH: 'legacy_webhook_hash_only'
+            FLW_WEBHOOK_SECRET_HASH: 'flw_webhook_hash_only'
         });
         assert.ok(flwAdapter instanceof FlutterwaveAdapter);
-        assert.strictEqual(flwAdapter.encryptionKey, '');
-        assert.strictEqual(flwAdapter.webhookSecretHash, 'legacy_webhook_hash_only');
+        assert.strictEqual(flwAdapter.webhookSecretHash, 'flw_webhook_hash_only');
 
         // Placeholder webhook hash must never pass signature verification outside stub mode
         const unsafeAdapter = new FlutterwaveAdapter({
@@ -164,7 +152,7 @@ test('Payment config validation enforces explicit non-placeholder secrets and ke
         assert.strictEqual(unsafeAdapter.verifyWebhookSignature('{}', 'default_webhook_secret'), false);
     });
 
-    await t.test('Legacy non-placeholder webhook aliases remain supported for webhook verification', () => {
+    await t.test('Legacy webhook aliases no longer satisfy canonical FLW_WEBHOOK_SECRET_HASH validation', () => {
         const legacy = configSchema.safeParse({
             NODE_ENV: 'production',
             DATABASE_URL: BASE_DB,
@@ -175,7 +163,7 @@ test('Payment config validation enforces explicit non-placeholder secrets and ke
             FLW_SECRET_KEY: 'FLWSECK_LIVE_actual_key',
             WEBHOOK_SECRET_HASH: 'legacy_explicit_webhook_secret'
         });
-        assert.strictEqual(legacy.success, true);
+        assert.strictEqual(legacy.success, false);
     });
 
     await t.test('FLW_BASE_URL optional validation, config preservation, and adapter fallback', () => {

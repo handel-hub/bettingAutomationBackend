@@ -442,11 +442,7 @@ export function initializePaymentAdapter(providerOrSecretKey, options = {}) {
     console.log('Initializing Flutterwave payment provider');
     const webhookSecretHash =
       config.FLW_WEBHOOK_SECRET_HASH ||
-      config.webhookSecretHash ||
-      config.WEBHOOK_SECRET_HASH ||
-      config.secretHash ||
-      config.FLW_SECRET_HASH ||
-      config.PAYMENT_WEBHOOK_SECRET;
+      config.webhookSecretHash;
 
     const isTestStubAllowed = (config.NODE_ENV === 'test' || process.env.NODE_ENV === 'test') &&
       (config.ALLOW_TEST_PAYMENT_STUB === 'true' || process.env.ALLOW_TEST_PAYMENT_STUB === 'true');
@@ -457,9 +453,6 @@ export function initializePaymentAdapter(providerOrSecretKey, options = {}) {
 
     const flw = new FlutterwaveAdapter({
       secretKey: config.FLW_SECRET_KEY || config.secretKey,
-      publicKey: config.FLW_PUBLIC_KEY || config.publicKey,
-      // Strictly isolated: FLW_ENCRYPTION_KEY never falls back to FLW_SECRET_HASH
-      encryptionKey: config.FLW_ENCRYPTION_KEY || config.encryptionKey,
       webhookSecretHash,
       baseUrl: config.FLW_BASE_URL || config.baseUrl
     });

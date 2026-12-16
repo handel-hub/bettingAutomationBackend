@@ -14,32 +14,18 @@ export class FlutterwaveAdapter {
   /**
    * @param {Object} [config]
    * @param {string} [config.secretKey] - API Secret Key (e.g. FLWSECK_TEST-...)
-   * @param {string} [config.publicKey] - API Public Key (e.g. FLWPUBK_TEST-...)
-   * @param {string} [config.encryptionKey] - API Encryption Key (from API Keys tab for 3DES payload encryption)
-   * @param {string} [config.FLW_ENCRYPTION_KEY] - Env alias for encryptionKey
-   * @param {string} [config.FLW_WEBHOOK_SECRET_HASH] - Preferred env alias for webhookSecretHash
+   * @param {string} [config.FLW_WEBHOOK_SECRET_HASH] - Env alias for webhookSecretHash
    * @param {string} [config.webhookSecretHash] - Webhook Secret Hash for verif-hash (e.g. 2BEx@5@9$TiK!be)
-   * @param {string} [config.secretHash] - Legacy alias for webhookSecretHash
    * @param {string} [config.baseUrl]
    */
   constructor(config = {}) {
     this.secretKey = config.secretKey || process.env.FLW_SECRET_KEY || '';
-    this.publicKey = config.publicKey || process.env.FLW_PUBLIC_KEY || '';
-    
-    // API Encryption Key (strictly separated from webhook secret hash; never falls back to FLW_SECRET_HASH)
-    this.encryptionKey = config.encryptionKey || config.FLW_ENCRYPTION_KEY || process.env.FLW_ENCRYPTION_KEY || '';
 
     // Webhook Secret Hash (from Webhooks tab for verif-hash / flutterwave-signature verification)
     this.webhookSecretHash = (
       config.FLW_WEBHOOK_SECRET_HASH ||
       config.webhookSecretHash ||
       process.env.FLW_WEBHOOK_SECRET_HASH ||
-      config.WEBHOOK_SECRET_HASH ||
-      config.secretHash ||
-      process.env.WEBHOOK_SECRET_HASH ||
-      config.FLW_SECRET_HASH ||
-      process.env.FLW_SECRET_HASH ||
-      config.PAYMENT_WEBHOOK_SECRET ||
       ''
     );
     // Backward-compatible alias

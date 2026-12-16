@@ -137,8 +137,6 @@ test('Stage 9 Corrective Pass: Flutterwave Identity, FLW_BASE_URL, Catalog & Pas
     process.env.DATABASE_URL = testUrl.toString();
     process.env.PAYMENT_PROVIDER = 'flutterwave';
     process.env.FLW_SECRET_KEY = 'FLWSECK_TEST_stage9_corrective_key';
-    process.env.FLW_PUBLIC_KEY = 'FLWPUBK_TEST_stage9_corrective_key';
-    process.env.FLW_ENCRYPTION_KEY = 'stage9_enc_key_value';
     process.env.FLW_WEBHOOK_SECRET_HASH = 'stage9_wh_secret_value';
     process.env.FLW_BASE_URL = flwBaseUrl;
     process.env.ALLOW_TEST_PAYMENT_STUB = 'false';

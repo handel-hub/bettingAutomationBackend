@@ -38,7 +38,7 @@ test('Flutterwave v3 Payment Gateway Test Suite', async (t) => {
   const secretKey = 'FLWSECK_TEST-mock-key-123';
   const flwAdapter = new FlutterwaveAdapter({
     secretKey,
-    secretHash
+    webhookSecretHash: secretHash
   });
 
   // 1. Adapter Webhook Signature Verification
@@ -93,7 +93,7 @@ test('Flutterwave v3 Payment Gateway Test Suite', async (t) => {
     // Switch to Flutterwave
     const flwProv = initializePaymentAdapter('flutterwave', {
       FLW_SECRET_KEY: secretKey,
-      FLW_SECRET_HASH: secretHash
+      FLW_WEBHOOK_SECRET_HASH: secretHash
     });
     assert.ok(flwProv instanceof FlutterwaveAdapter);
     assert.strictEqual(getProvider(), flwProv);
@@ -113,7 +113,7 @@ test('Flutterwave v3 Payment Gateway Test Suite', async (t) => {
     // Re-initialize Flutterwave for subsequent HTTP tests
     initializePaymentAdapter('flutterwave', {
       FLW_SECRET_KEY: secretKey,
-      FLW_SECRET_HASH: secretHash
+      FLW_WEBHOOK_SECRET_HASH: secretHash
     });
   });
 

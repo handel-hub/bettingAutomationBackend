@@ -43,8 +43,6 @@ test('Stage 10: Abandoned checkout error semantics & cross-account transaction c
     process.env.PAYMENT_PROVIDER = 'flutterwave';
     process.env.ALLOW_TEST_PAYMENT_STUB = 'false';
     process.env.FLW_SECRET_KEY = 'FLWSECK_TEST-a1b2c3d4e5f6a1b2c3d4e5f6-X';
-    process.env.FLW_PUBLIC_KEY = 'FLWPUBK_TEST-a1b2c3d4e5f6a1b2c3d4e5f6-X';
-    process.env.FLW_ENCRYPTION_KEY = 'stage10_enc_key';
     process.env.FLW_WEBHOOK_SECRET_HASH = 'stage10_webhook_secret';
     process.env.KMS_PROVIDER = 'local';
     process.env.KMS_LOCAL_SECRET = `s10_kms_${crypto.randomBytes(24).toString('hex')}`;
