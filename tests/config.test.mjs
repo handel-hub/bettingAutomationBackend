@@ -177,4 +177,40 @@ test('Payment config validation enforces explicit non-placeholder secrets and ke
         });
         assert.strictEqual(legacy.success, true);
     });
+
+    await t.test('FLW_BASE_URL optional validation, config preservation, and adapter fallback', () => {
+        const withUrl = configSchema.safeParse({
+            NODE_ENV: 'development',
+            DATABASE_URL: BASE_DB,
+            PAYMENT_PROVIDER: 'flutterwave',
+            FLW_SECRET_KEY: 'FLWSECK_TEST_actual_key',
+            FLW_WEBHOOK_SECRET_HASH: 'flw_webhook_hash_distinct_value',
+            FLW_BASE_URL: 'http://127.0.0.1:4100/v3'
+        });
+        assert.strictEqual(withUrl.success, true);
+        assert.strictEqual(withUrl.data.FLW_BASE_URL, 'http://127.0.0.1:4100/v3');
+
+        const badUrl = configSchema.safeParse({
+            NODE_ENV: 'development',
+            DATABASE_URL: BASE_DB,
+            PAYMENT_PROVIDER: 'flutterwave',
+            FLW_SECRET_KEY: 'FLWSECK_TEST_actual_key',
+            FLW_WEBHOOK_SECRET_HASH: 'flw_webhook_hash_distinct_value',
+            FLW_BASE_URL: 'not-a-valid-url'
+        });
+        assert.strictEqual(badUrl.success, false);
+
+        const configuredAdapter = initializePaymentAdapter('flutterwave', {
+            FLW_SECRET_KEY: 'FLWSECK_TEST_actual_key',
+            FLW_WEBHOOK_SECRET_HASH: 'flw_webhook_hash_distinct_value',
+            FLW_BASE_URL: 'http://127.0.0.1:4100/v3/'
+        });
+        assert.strictEqual(configuredAdapter.baseUrl, 'http://127.0.0.1:4100/v3');
+
+        const defaultAdapter = initializePaymentAdapter('flutterwave', {
+            FLW_SECRET_KEY: 'FLWSECK_TEST_actual_key',
+            FLW_WEBHOOK_SECRET_HASH: 'flw_webhook_hash_distinct_value'
+        });
+        assert.strictEqual(defaultAdapter.baseUrl, 'https://api.flutterwave.com/v3');
+    });
 });

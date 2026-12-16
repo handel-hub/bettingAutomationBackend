@@ -45,7 +45,9 @@ export class FlutterwaveAdapter {
     // Backward-compatible alias
     this.secretHash = this.webhookSecretHash;
 
-    this.baseUrl = config.baseUrl || 'https://api.flutterwave.com/v3';
+    this.baseUrl = String(config.baseUrl || process.env.FLW_BASE_URL || 'https://api.flutterwave.com/v3')
+      .trim()
+      .replace(/\/+$/, '');
   }
 
   /**

@@ -405,7 +405,8 @@ export async function processOutboxEvent(event) {
               return true;
             }
 
-            const providerSubId = payload.data?.subscription_code || payload.data?.flw_ref || null;
+            const { extractRecurringSubscriptionId } = await import('../domain/payment/verification-service.mjs');
+            const providerSubId = extractRecurringSubscriptionId(payload.data);
             const { applyPaymentSuccess } = await import('../domain/billing/service.mjs');
             try {
               await applyPaymentSuccess(client, {

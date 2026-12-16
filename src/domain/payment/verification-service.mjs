@@ -64,6 +64,35 @@ function majorToMinorUnits(val) {
 }
 
 /**
+ * Extract a genuine per-subscription recurring provider identifier.
+ * Transaction charge references (e.g. Flutterwave `flw_ref`, `tx_ref`, `reference`)
+ * and shared plan templates (`plan.plan_code`, `payment_plan`) must never be stored
+ * in the unique `subscriptions.provider_subscription_id` column.
+ *
+ * @param {any} data
+ * @returns {string | null}
+ */
+export function extractRecurringSubscriptionId(data) {
+  if (!data || typeof data !== 'object') return null;
+  const candidate =
+    data.subscription_code ||
+    data.subscription?.subscription_code ||
+    data.subscription_id ||
+    data.subscription?.id ||
+    null;
+  if (candidate === null || candidate === undefined) return null;
+  const normalized = String(candidate).trim();
+  if (!normalized) return null;
+
+  const txRefCandidates = [data.flw_ref, data.tx_ref, data.reference]
+    .filter((v) => v !== null && v !== undefined)
+    .map((v) => String(v).trim());
+  if (txRefCandidates.includes(normalized)) return null;
+
+  return normalized;
+}
+
+/**
  * Normalize Paystack, Flutterwave, or test-stub verification response into a canonical DTO.
  *
  * @param {'paystack' | 'flutterwave' | 'stub'} providerName
@@ -134,13 +163,15 @@ export function normalizeProviderTransaction(providerName, rawTx, fallbackRefere
 
   const metadata = data.meta || data.metadata || {};
   const customerEmail = data.customer?.email ? String(data.customer.email).trim().toLowerCase() : null;
-  const providerSubId = data.subscription_code || data.plan?.plan_code || data.payment_plan || data.flw_ref || null;
+  const providerSubId = extractRecurringSubscriptionId(data);
+  const flwRef = data.flw_ref ? String(data.flw_ref).trim() : null;
 
   return {
     provider: providerName,
     providerTxId,
     rawTxIdPresent: Boolean(rawTxId),
     providerReference,
+    flwRef,
     rawStatus,
     financialStatus,
     paidAmountMinor,
@@ -151,7 +182,7 @@ export function normalizeProviderTransaction(providerName, rawTx, fallbackRefere
     paymentMethodSummary: extractPaymentMethodSummary(data),
     customerEmail,
     metadata,
-    providerSubId: providerSubId ? String(providerSubId) : null,
+    providerSubId,
     receiptUrl: data.receipt_url || null,
     sanitizedPayload: sanitizeProviderPayload(rawTx)
   };
@@ -625,7 +656,12 @@ export async function verifyAndRecordPayment({
       customerEmail: normalized.customerEmail,
       paidAt: normalized.paidAt,
       providerPayload: normalized.sanitizedPayload,
-      verificationMetadata: { source, expectedAmountMinor, paidAmountMinor: normalized.paidAmountMinor }
+      verificationMetadata: {
+        source,
+        expectedAmountMinor,
+        paidAmountMinor: normalized.paidAmountMinor,
+        ...(normalized.flwRef ? { flwRef: normalized.flwRef } : {})
+      }
     });
 
     // 6. Check duplicate successful payment on the same checkout session

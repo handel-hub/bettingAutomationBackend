@@ -61,6 +61,7 @@ export const configSchema = z.object({
   FLW_PUBLIC_KEY: z.string().min(1).optional(),
   FLW_ENCRYPTION_KEY: z.string().min(1).optional(),
   FLW_WEBHOOK_SECRET_HASH: z.string().min(1).optional(),
+  FLW_BASE_URL: z.string().url().optional(),
   // Deprecated legacy webhook-only aliases (never used for encryption).
   FLW_SECRET_HASH: z.string().min(1).optional(),
   WEBHOOK_SECRET_HASH: z.string().min(1).optional(),
