@@ -3,209 +3,213 @@ import { withTransaction } from '../../persistence/transaction.mjs';
 import {
   findByInstallationAndPublicKey,
   findClones,
-  countActiveByAccount,
   enforceSeatLimitWithDormancyReclamation,
   createMachine,
+  bindExistingMachineAccount,
   createSessionState
 } from './repository.mjs';
 
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const PUBKEY_HEX_REGEX = /^[0-9a-f]{64}$/i;
+
+function createServiceError(message, code, status) {
+  const err = /** @type {any} */ (new Error(message));
+  err.code = code;
+  err.status = status;
+  return err;
+}
+
+function validateAndNormalizeDescriptor(installationId, descriptor) {
+  const derivedHardwareId = installationId.replace(/^inst_/, '');
+  const safeDescriptor = (descriptor && typeof descriptor === 'object' && !Array.isArray(descriptor))
+    ? { ...descriptor }
+    : {};
+
+  if (
+    safeDescriptor.hardwareId &&
+    String(safeDescriptor.hardwareId) !== derivedHardwareId &&
+    String(safeDescriptor.hardwareId) !== installationId
+  ) {
+    throw createServiceError(
+      'Descriptor hardwareId does not match installationId',
+      'INVALID_FORMAT',
+      400
+    );
+  }
+
+  safeDescriptor.hardwareId = safeDescriptor.hardwareId || derivedHardwareId;
+  return safeDescriptor;
+}
+
+async function resolveSessionAccountId(client, authenticatedSessionId) {
+  if (!authenticatedSessionId) return null;
+
+  if (UUID_REGEX.test(String(authenticatedSessionId))) {
+    const sessionRes = await client.query(
+      "SELECT account_id FROM sessions WHERE session_id = $1 AND status IN ('AUTHENTICATED', 'PARTIAL')",
+      [authenticatedSessionId]
+    );
+    if (sessionRes.rows.length > 0) {
+      return sessionRes.rows[0].account_id;
+    }
+  }
+
+  const auditRes = await client.query(
+    "SELECT account_id FROM security_events WHERE metadata->>'partial_token' = $1 AND event_type = 'LOGIN_SUCCESS' AND created_at > now() - interval '2 hours' LIMIT 1",
+    [authenticatedSessionId]
+  );
+  return auditRes.rows[0]?.account_id || null;
+}
+
+async function enforceAccountSeatLimit(client, accountId, excludeMachineId = null) {
+  await client.query('SELECT account_id FROM accounts WHERE account_id = $1 FOR UPDATE', [accountId]);
+
+  const licenseRes = await client.query(
+    "SELECT limits FROM licenses WHERE account_id = $1 AND status = 'VALID' AND (expires_at IS NULL OR expires_at > now()) ORDER BY issued_at DESC LIMIT 1",
+    [accountId]
+  );
+  const maxMachines = licenseRes.rows[0]?.limits?.max_machines || 5;
+
+  const seatCheck = await enforceSeatLimitWithDormancyReclamation(
+    client,
+    accountId,
+    maxMachines,
+    excludeMachineId,
+    process.env.DORMANT_MACHINE_THRESHOLD || '1 hour'
+  );
+  if (!seatCheck.allowed) {
+    throw createServiceError(
+      `SEAT_LIMIT_EXCEEDED: Maximum ${maxMachines} active machines allowed`,
+      'SEAT_LIMIT_EXCEEDED',
+      403
+    );
+  }
+
+  return Array.isArray(seatCheck.evictedMachineIds) ? seatCheck.evictedMachineIds : [];
+}
+
 /**
- * Register a new machine
- * @param {string} installationId 
- * @param {string} publicKeyHex 
- * @param {any} descriptor 
- * @param {string} selfSignature 
- * @param {string} authenticatedSessionId 
+ * Register a machine idempotently with Ed25519 self-signature verification.
+ * @param {string} installationId
+ * @param {string} publicKeyHex
+ * @param {any} descriptor
+ * @param {string} selfSignature
+ * @param {string | null} authenticatedSessionId
  * @returns {Promise<any>}
  */
 export async function register(installationId, publicKeyHex, descriptor, selfSignature, authenticatedSessionId = null) {
-  const txResult = await withTransaction('SERIALIZABLE', async (client) => {
-    let accountId = null;
-    let evictedMachineIds = [];
+  if (typeof installationId !== 'string' || !installationId.trim()) {
+    throw createServiceError('Missing or invalid installationId', 'VALIDATION', 400);
+  }
+  if (typeof publicKeyHex !== 'string' || !PUBKEY_HEX_REGEX.test(publicKeyHex.trim())) {
+    throw createServiceError('publicKeyHex must be a 64-character hex string', 'INVALID_FORMAT', 400);
+  }
+  if (typeof selfSignature !== 'string' || !selfSignature.trim()) {
+    throw createServiceError('Missing or invalid selfSignature', 'VALIDATION', 400);
+  }
 
-    // 1. If authenticatedSessionId provided, resolve account_id
-    if (authenticatedSessionId) {
-      const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-      const sessionRes = UUID_REGEX.test(String(authenticatedSessionId))
-        ? await client.query('SELECT account_id FROM sessions WHERE session_id = $1 AND status IN (\'AUTHENTICATED\', \'PARTIAL\')', [authenticatedSessionId])
-        : { rows: [] };
-      if (sessionRes.rows.length > 0) {
-        accountId = sessionRes.rows[0].account_id;
-      } else {
-        // Check if authenticatedSessionId is in security_events metadata as partial_token
-        const auditRes = await client.query(
-          "SELECT account_id FROM security_events WHERE metadata->>'partial_token' = $1 AND event_type = 'LOGIN_SUCCESS' AND created_at > now() - interval '2 hours' LIMIT 1",
-          [authenticatedSessionId]
-        );
-        if (auditRes.rows.length > 0) {
-          accountId = auditRes.rows[0].account_id;
-        }
-      }
-    }
-    
-    // 2. Verify selfSignature using publicKeyHex BEFORE returning existing record or checking clones (USF-10 / HIGH-06)
-    // CP signs `REGISTRATION:${hardwareId}` where installationId is `inst_${hardwareId}`
-    const { verify } = await import('../../crypto/ed25519.mjs');
-    const pubKeyBuffer = Buffer.from(publicKeyHex, 'hex');
-    const derivedHardwareId = String(installationId).replace(/^inst_/, '');
-    const safeDescriptor = (descriptor && typeof descriptor === 'object' && !Array.isArray(descriptor))
-      ? { ...descriptor }
-      : {};
-    if (
-      safeDescriptor.hardwareId &&
-      String(safeDescriptor.hardwareId) !== derivedHardwareId &&
-      String(safeDescriptor.hardwareId) !== String(installationId)
-    ) {
-      const err = new Error('Descriptor hardwareId does not match installationId');
-      // @ts-ignore
-      err.code = 'INVALID_FORMAT';
-      // @ts-ignore
-      err.status = 400;
-      throw err;
-    }
-    safeDescriptor.hardwareId = safeDescriptor.hardwareId || derivedHardwareId;
-    const hardwareId = safeDescriptor.hardwareId;
-    const msg1 = Buffer.from(`REGISTRATION:${hardwareId}`, 'utf8');
-    const msg2 = Buffer.from(String(installationId), 'utf8');
+  const normalizedInstallationId = installationId.trim();
+  const normalizedPubKeyHex = publicKeyHex.trim().toLowerCase();
+  const safeDescriptor = validateAndNormalizeDescriptor(normalizedInstallationId, descriptor);
 
-    let validSig = false;
+  // Verify selfSignature BEFORE inspecting or mutating database records (USF-10 / HIGH-06)
+  const { verify } = await import('../../crypto/ed25519.mjs');
+  const pubKeyBuffer = Buffer.from(normalizedPubKeyHex, 'hex');
+  const msg1 = Buffer.from(`REGISTRATION:${safeDescriptor.hardwareId}`, 'utf8');
+  const msg2 = Buffer.from(normalizedInstallationId, 'utf8');
+
+  let validSig = false;
+  try {
+    validSig = verify(pubKeyBuffer, msg1, selfSignature);
+  } catch {}
+  if (!validSig) {
     try {
-      validSig = verify(pubKeyBuffer, msg1, selfSignature);
+      validSig = verify(pubKeyBuffer, msg2, selfSignature);
     } catch {}
-    if (!validSig) {
-      try {
-        validSig = verify(pubKeyBuffer, msg2, selfSignature);
-      } catch {}
-    }
-    if (!validSig) {
-      const err = new Error('Invalid self-signature');
-      // @ts-ignore
-      err.code = 'INVALID_SIGNATURE';
-      // @ts-ignore
-      err.status = 403;
-      throw err;
-    }
+  }
+  if (!validSig) {
+    throw createServiceError('Invalid self-signature', 'INVALID_SIGNATURE', 403);
+  }
 
-    // 3. Check for duplicate installationId / publicKeyHex (idempotent registration after signature verification)
-    const existing = await findByInstallationAndPublicKey(client, installationId, publicKeyHex);
-    if (existing) {
-      if (existing.status === 'REVOKED' && accountId) {
-        await client.query('SELECT account_id FROM accounts WHERE account_id = $1 FOR UPDATE', [accountId]);
+  let txResult;
+  const maxUniqueRetries = 3;
+  for (let attempt = 0; ; attempt++) {
+    try {
+      txResult = await withTransaction('SERIALIZABLE', async (client) => {
+        const accountId = await resolveSessionAccountId(client, authenticatedSessionId);
 
-        const licenseRes = await client.query(
-          "SELECT limits FROM licenses WHERE account_id = $1 AND status = 'VALID' AND (expires_at IS NULL OR expires_at > now()) ORDER BY issued_at DESC LIMIT 1",
-          [accountId]
-        );
-        const maxMachines = licenseRes.rows[0]?.limits?.max_machines || 5;
+        // Idempotent repeat registration for matching (installationId, publicKeyHex)
+        const existing = await findByInstallationAndPublicKey(client, normalizedInstallationId, normalizedPubKeyHex);
+        if (existing) {
+          if (existing.account_id && accountId && existing.account_id !== accountId) {
+            throw createServiceError('Machine is already bound to another account', 'MACHINE_ACCOUNT_MISMATCH', 403);
+          }
 
-        const seatCheck = await enforceSeatLimitWithDormancyReclamation(
-          client,
+          // Bind an unbound active machine only after verifying seat availability;
+          // never reset REVOKED or non-active machines back to active via /register.
+          if (
+            accountId &&
+            !existing.account_id &&
+            (existing.status === 'REGISTERED' || existing.status === 'VERIFIED')
+          ) {
+            const evictedMachineIds = await enforceAccountSeatLimit(client, accountId, existing.machine_id);
+            const boundMachine = await bindExistingMachineAccount(
+              client,
+              existing.machine_id,
+              accountId,
+              safeDescriptor
+            );
+            await createSessionState(client, accountId, existing.machine_id);
+            return {
+              newMachine: boundMachine || existing,
+              evictedMachineIds: Array.isArray(evictedMachineIds) ? evictedMachineIds : []
+            };
+          }
+
+          return { newMachine: existing, evictedMachineIds: [] };
+        }
+
+        // Clone detection (installation_id key mismatch or public_key_hex installation mismatch)
+        const clones = await findClones(client, normalizedInstallationId, normalizedPubKeyHex);
+        if (clones.length > 0) {
+          throw createServiceError('CLONE_SUSPECTED', 'CLONE_SUSPECTED', 403);
+        }
+
+        // Seat limit check against active license / plan limits if accountId is known
+        const evictedMachineIds = accountId
+          ? await enforceAccountSeatLimit(client, accountId, null)
+          : [];
+
+        const newMachine = await createMachine(client, {
+          installationId: normalizedInstallationId,
           accountId,
-          maxMachines,
-          existing.machine_id,
-          process.env.DORMANT_MACHINE_THRESHOLD || '1 hour'
-        );
-        if (!seatCheck.allowed) {
-          const err = /** @type {any} */ (new Error(`SEAT_LIMIT_EXCEEDED: Maximum ${maxMachines} active machines allowed`));
-          err.status = 403;
-          err.code = 'SEAT_LIMIT_EXCEEDED';
-          throw err;
-        }
-        if (seatCheck.evictedMachineIds?.length) {
-          evictedMachineIds.push(...seatCheck.evictedMachineIds);
+          publicKeyHex: normalizedPubKeyHex,
+          descriptor: safeDescriptor
+        });
+
+        if (accountId) {
+          await createSessionState(client, accountId, newMachine.machine_id);
         }
 
-        const reactRes = await client.query(
-          `UPDATE machines
-           SET account_id = $1,
-               status = 'REGISTERED',
-               revoked_at = NULL,
-               machine_generation = machine_generation + 1,
-               descriptor = $2,
-               last_verified_at = now(),
-               updated_at = now()
-           WHERE machine_id = $3
-           RETURNING *`,
-          [accountId, JSON.stringify(safeDescriptor), existing.machine_id]
-        );
-        await client.query(
-          `INSERT INTO machine_session_states (account_id, machine_id, session_generation, authorization_revision, machine_generation)
-           VALUES ($1, $2, 1, 1, 1)
-           ON CONFLICT (account_id, machine_id)
-           DO UPDATE SET machine_generation = machine_session_states.machine_generation + 1,
-                         session_generation = machine_session_states.session_generation + 1,
-                         updated_at = now()`,
-          [accountId, existing.machine_id]
-        );
-        return { newMachine: reactRes.rows[0], evictedMachineIds };
+        return { newMachine, evictedMachineIds };
+      }, 5);
+      break;
+    } catch (err) {
+      // Concurrent first-time registration for the same machine can race on unique index 23505;
+      // retrying resolves the winner cleanly as idempotent repeat registration (or CLONE_SUSPECTED).
+      if (err && /** @type {any} */ (err).code === '23505' && attempt < maxUniqueRetries) {
+        await new Promise((resolve) => setTimeout(resolve, 15 + Math.floor(Math.random() * 25)));
+        continue;
       }
-
-      // Without an authenticated operator session, keep existing status as-is (never un-revoke anonymously)
-      return { newMachine: existing, evictedMachineIds: [] };
-    }
-    
-    // 4. Clone detection (same installation_id, different public_key)
-    const clones = await findClones(client, installationId, publicKeyHex);
-    if (clones.length > 0) {
-      const err = new Error('CLONE_SUSPECTED');
-      // @ts-ignore
-      err.code = 'CLONE_SUSPECTED';
-      // @ts-ignore
-      err.status = 403;
       throw err;
     }
-    
-    // 5. Seat limit check against active license / plan limits if accountId is known
-    if (accountId) {
-      // Row lock account to prevent seat limit race condition (BACKEND-CONC-002)
-      await client.query('SELECT account_id FROM accounts WHERE account_id = $1 FOR UPDATE', [accountId]);
+  }
 
-      const licenseRes = await client.query(
-        "SELECT limits FROM licenses WHERE account_id = $1 AND status = 'VALID' AND (expires_at IS NULL OR expires_at > now()) ORDER BY issued_at DESC LIMIT 1",
-        [accountId]
-      );
-      const maxMachines = licenseRes.rows[0]?.limits?.max_machines || 5;
-      
-      const seatCheck = await enforceSeatLimitWithDormancyReclamation(
-        client,
-        accountId,
-        maxMachines,
-        null,
-        process.env.DORMANT_MACHINE_THRESHOLD || '1 hour'
-      );
-      if (!seatCheck.allowed) {
-        const err = new Error(`SEAT_LIMIT_EXCEEDED: Maximum ${maxMachines} active machines allowed`);
-        // @ts-ignore
-        err.status = 403;
-        // @ts-ignore
-        err.code = 'SEAT_LIMIT_EXCEEDED';
-        throw err;
-      }
-      if (seatCheck.evictedMachineIds?.length) {
-        evictedMachineIds.push(...seatCheck.evictedMachineIds);
-      }
-    }
-    
-    // 6. Insert machine
-    const newMachine = await createMachine(client, {
-      installationId,
-      accountId,
-      publicKeyHex,
-      descriptor: safeDescriptor
-    });
-    
-    // Insert initial generation state if account is bound
-    if (accountId) {
-      await createSessionState(client, accountId, newMachine.machine_id);
-    }
-    
-    return { newMachine, evictedMachineIds };
-  });
-
-  if (txResult.evictedMachineIds.length > 0) {
+  const evictedMachineIds = Array.isArray(txResult?.evictedMachineIds) ? txResult.evictedMachineIds : [];
+  if (evictedMachineIds.length > 0) {
     try {
       const { closeWebSocketsForTarget } = await import('../../websocket/server.mjs');
-      for (const evictedId of txResult.evictedMachineIds) {
+      for (const evictedId of evictedMachineIds) {
         closeWebSocketsForTarget({ machineId: evictedId });
       }
     } catch {}

@@ -48,7 +48,9 @@ export async function findByInstallationAndPublicKey(client, installationId, pub
 }
 
 /**
- * Find suspected clones with same installation_id but different public_key
+ * Find suspected clones:
+ * - same installation_id with a different public_key_hex, OR
+ * - same public_key_hex with a different installation_id
  * @param {import('pg').PoolClient | import('pg').Pool} client
  * @param {string} installationId
  * @param {string} publicKeyHex
@@ -57,7 +59,10 @@ export async function findByInstallationAndPublicKey(client, installationId, pub
 export async function findClones(client, installationId, publicKeyHex) {
   const runner = client || getPool();
   const res = await runner.query(
-    'SELECT machine_id FROM machines WHERE installation_id = $1 AND public_key_hex != $2',
+    `SELECT machine_id
+     FROM machines
+     WHERE (installation_id = $1 AND public_key_hex != $2)
+        OR (public_key_hex = $2 AND installation_id != $1)`,
     [installationId, publicKeyHex]
   );
   return res.rows;
@@ -92,6 +97,29 @@ export async function createMachine(client, { installationId, accountId, publicK
     RETURNING *
   `, [installationId, accountId, publicKeyHex, JSON.stringify(descriptor || {})]);
   return res.rows[0];
+}
+
+/**
+ * Bind an unbound active machine to an authenticated account without altering its identity or status.
+ * @param {import('pg').PoolClient | import('pg').Pool} client
+ * @param {string} machineId
+ * @param {string} accountId
+ * @param {any} descriptor
+ * @returns {Promise<any>}
+ */
+export async function bindExistingMachineAccount(client, machineId, accountId, descriptor) {
+  const runner = client || getPool();
+  const res = await runner.query(`
+    UPDATE machines
+    SET account_id = $1,
+        descriptor = $2,
+        updated_at = now()
+    WHERE machine_id = $3
+      AND account_id IS NULL
+      AND status IN ('REGISTERED', 'VERIFIED')
+    RETURNING *
+  `, [accountId, JSON.stringify(descriptor || {}), machineId]);
+  return res.rows[0] || null;
 }
 
 /**

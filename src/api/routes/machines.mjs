@@ -91,17 +91,26 @@ router.delete('/:machineId', operatorAuth, async (req, res, next) => {
 
 router.post('/register', ipRateLimiter, async (req, res, next) => {
   try {
-    const payload = (req.body && req.body.payload && typeof req.body.payload === 'object') ? req.body.payload : req.body;
+    const rawBody = (req.body && typeof req.body === 'object' && !Array.isArray(req.body)) ? req.body : {};
+    const payload = (rawBody.payload && typeof rawBody.payload === 'object' && !Array.isArray(rawBody.payload))
+      ? rawBody.payload
+      : rawBody;
     const { installationId, publicKeyHex, descriptor, selfSignature } = payload;
-    
+
     // Support sessionId from payload or auth headers if present
     const authHeader = req.headers['authorization'];
-    const bearerSession = (authHeader && authHeader.startsWith('Bearer ')) ? authHeader.slice(7).trim() : null;
+    const bearerSession = (typeof authHeader === 'string' && authHeader.startsWith('Bearer '))
+      ? authHeader.slice(7).trim()
+      : null;
     const sessionId = payload.sessionId || req.headers['x-session-id'] || bearerSession || null;
-    
-    if (!installationId || !publicKeyHex || !selfSignature) {
+
+    if (
+      typeof installationId !== 'string' || !installationId.trim() ||
+      typeof publicKeyHex !== 'string' || !publicKeyHex.trim() ||
+      typeof selfSignature !== 'string' || !selfSignature.trim()
+    ) {
       return res.status(400).json({
-        error: { code: 'VALIDATION', message: 'Missing installationId, publicKeyHex, or selfSignature' }
+        error: { code: 'VALIDATION', message: 'Missing or invalid installationId, publicKeyHex, or selfSignature' }
       });
     }
 
