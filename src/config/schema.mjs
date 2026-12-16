@@ -72,7 +72,7 @@ export const configSchema = z.object({
   LOG_LEVEL: z.string().optional().default('info'),
   CIRCUIT_BREAKER_THRESHOLD: z.coerce.number().default(10),
   CIRCUIT_BREAKER_WINDOW_MS: z.coerce.number().default(60000),
-  SEAT_LIMIT_MAX: z.coerce.number().default(5),
+  SEAT_LIMIT_MAX: z.coerce.number().default(1),
   NONCE_TTL_SECONDS: z.coerce.number().default(30),
   ALLOW_TEST_PAYMENT_STUB: z.enum(['true', 'false']).optional().default('false'),
   ALLOW_TEST_PROVISIONING: z.enum(['true', 'false']).optional().default('false'),
