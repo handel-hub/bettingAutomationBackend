@@ -421,6 +421,21 @@ export async function updateVaultAccount(accountId, bettingAccountId, input) {
       params.push(Boolean(input.isActive));
       sets.push(`is_active = $${params.length}`);
     }
+    if (input?.lastBetAt !== undefined) {
+      params.push(input.lastBetAt ? new Date(input.lastBetAt).toISOString() : null);
+      sets.push(`last_bet_at = $${params.length}`);
+    }
+    if (input?.lastBetSource !== undefined) {
+      params.push(input.lastBetSource ? String(input.lastBetSource).trim().slice(0, 32) : null);
+      sets.push(`last_bet_source = $${params.length}`);
+    }
+    if (input?.lastBetLatencyMs !== undefined) {
+      const ms = input.lastBetLatencyMs === null || input.lastBetLatencyMs === ''
+        ? null
+        : Math.max(0, Math.round(Number(input.lastBetLatencyMs)));
+      params.push(Number.isFinite(ms) ? ms : null);
+      sets.push(`last_bet_latency_ms = $${params.length}`);
+    }
     if (input?.tags !== undefined && Array.isArray(input.tags)) {
       params.push(JSON.stringify(input.tags));
       sets.push(`tags = $${params.length}`);

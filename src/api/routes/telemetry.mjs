@@ -24,6 +24,9 @@ function maskSensitiveLogText(text) {
 
 const BetLogSchema = z.object({
   clientEventId: z.string().min(1).max(128).optional(),
+  bettingAccountId: z.string().uuid().optional(),
+  accountUsername: z.string().min(1).max(128).optional(),
+  platformDisplayName: z.string().min(1).max(64).optional(),
   slot: z.string().min(1).max(16),
   src: z.string().min(1).max(32),
   res: z.string().min(1).max(40),
@@ -87,6 +90,39 @@ router.post('/bet-logs', requireOperationalSession, async (req, res, next) => {
         parsed.grp || null, parsed.correlationId || null
       ]
     );
+
+    if (ins.rows.length > 0 && (parsed.bettingAccountId || parsed.accountUsername)) {
+      if (parsed.bettingAccountId) {
+        await pool.query(
+          `UPDATE betting_accounts
+           SET last_bet_at = now(),
+               last_bet_source = $1,
+               last_bet_latency_ms = $2,
+               updated_at = now()
+           WHERE id = $3 AND account_id = $4`,
+          [parsed.src.slice(0, 32), parsed.ms ?? null, parsed.bettingAccountId, accountId]
+        );
+      } else if (parsed.accountUsername) {
+        await pool.query(
+          `UPDATE betting_accounts
+           SET last_bet_at = now(),
+               last_bet_source = $1,
+               last_bet_latency_ms = $2,
+               updated_at = now()
+           WHERE account_id = $3
+             AND lower(account_username) = lower($4)
+             AND ($5::text IS NULL OR lower(platform_display_name) = lower($5))`,
+          [
+            parsed.src.slice(0, 32),
+            parsed.ms ?? null,
+            accountId,
+            parsed.accountUsername,
+            parsed.platformDisplayName || null
+          ]
+        );
+      }
+    }
+
     return res.status(ins.rows.length > 0 ? 201 : 200).json({
       ok: true,
       idempotent: ins.rows.length === 0,
