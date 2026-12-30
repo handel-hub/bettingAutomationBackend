@@ -56,24 +56,5 @@ jobs:
       - name: Run ecosystem E2E sync test
         run: node --test tests/ecosystem-e2e-sync.test.mjs
 
-      - name: Run unit, contract & proxy test suites
-        run: >-
-          node --test --test-concurrency=1
-          tests/adversarial.test.mjs
-          tests/apps-admin-releases.test.mjs
-          tests/boundary_conformance.test.mjs
-          tests/config.test.mjs
-          tests/contract_conformance.test.mjs
-          tests/domains.test.mjs
-          tests/final-e2e-remediation.test.mjs
-          tests/flutterwave.test.mjs
-          tests/init.test.mjs
-          tests/injectors.test.mjs
-          tests/observability.test.mjs
-          tests/otp_service.test.mjs
-          tests/payment-waf-resilience.test.mjs
-          tests/paystack-verify.test.mjs
-          tests/proxy-ticket.test.mjs
-          tests/remediation.test.mjs
-          tests/server-startup.test.mjs
-          tests/updates.test.mjs
+      - name: Run full test suite
+        run: npm test

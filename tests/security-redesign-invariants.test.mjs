@@ -22,7 +22,7 @@ import { initializePaymentAdapter } from '../src/adapters/payment/adapter.mjs';
 
 const PORT = 3099;
 const BASE_URL = `http://127.0.0.1:${PORT}`;
-const TESTER_ACCOUNT_ID = '9d627694-537d-4221-bafa-cf1f163c6bdc';
+let TESTER_ACCOUNT_ID = '9d627694-537d-4221-bafa-cf1f163c6bdc';
 
 // Ensure KMS_LOCAL_SECRET is set for vault encryption tests
 if (!process.env.KMS_LOCAL_SECRET || process.env.KMS_LOCAL_SECRET.length < 16) {
@@ -49,6 +49,12 @@ before(async () => {
   }
 
   const pool = getPool();
+  const testerRow = await pool.query(
+    "SELECT account_id FROM accounts WHERE email = 'tester@bettingautomation.com' LIMIT 1"
+  );
+  if (testerRow.rows[0]?.account_id) {
+    TESTER_ACCOUNT_ID = testerRow.rows[0].account_id;
+  }
   // Reset circuit breaker so tests that run revocation are not blocked
   await pool.query('DELETE FROM revocation_circuit_breaker');
   // Ensure tester account is ACTIVE, verified, and has generous machine limit for test setup

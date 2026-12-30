@@ -498,6 +498,11 @@ export async function authenticate(email, password, machineId, protocolVersion, 
       const deviceId = options?.deviceId || null;
       const deviceName = options?.deviceName || `${appSessionType} Device`;
 
+      if (license) {
+        // Row-lock account BEFORE counting seats so concurrent WEB_APP/ANDROID logins serialize cleanly.
+        await client.query('SELECT account_id FROM accounts WHERE account_id = $1 FOR UPDATE', [account.account_id]);
+      }
+
       const seatCountRes = await client.query(
         `SELECT
            (SELECT COUNT(*)::int FROM machines WHERE account_id = $1 AND status != 'REVOKED') AS machine_seats,
@@ -514,15 +519,16 @@ export async function authenticate(email, password, machineId, protocolVersion, 
       const appSeats = Number(seatCountRes.rows[0]?.app_seats || 0);
 
       if (license && (machineSeats + appSeats) >= maxSeats) {
-        // Row-lock account to prevent concurrent seat limit bypass (matches desktop path).
-        await client.query('SELECT account_id FROM accounts WHERE account_id = $1 FOR UPDATE', [account.account_id]);
-        const seatCheck = await enforceSeatLimitWithDormancyReclamation(
-          client,
-          account.account_id,
-          maxSeats,
-          null,
-          process.env.DORMANT_MACHINE_THRESHOLD || '1 hour'
-        );
+        const remainingMachineBudget = Math.max(0, maxSeats - appSeats);
+        const seatCheck = remainingMachineBudget > 0
+          ? await enforceSeatLimitWithDormancyReclamation(
+              client,
+              account.account_id,
+              remainingMachineBudget,
+              null,
+              process.env.DORMANT_MACHINE_THRESHOLD || '1 hour'
+            )
+          : { allowed: false, evictedMachineIds: [] };
         if (!seatCheck.allowed) {
           return {
             _seatLimitExceeded: {

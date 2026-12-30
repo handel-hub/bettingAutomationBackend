@@ -109,7 +109,9 @@ test('End-to-End Integration Flow: Auth -> Machine Registration -> Full Auth -> 
   const checkoutData = await checkoutRes.json();
   assert.ok(
     checkoutData.checkoutUrl.startsWith('https://checkout.paystack.com/') ||
-    checkoutData.checkoutUrl.includes('flutterwave.com'),
+    checkoutData.checkoutUrl.includes('flutterwave.com') ||
+    ((process.env.PAYMENT_PROVIDER === 'stub' || process.env.ALLOW_TEST_PAYMENT_STUB === 'true') &&
+      checkoutData.checkoutUrl.startsWith(`http://localhost:${PORT}/`)),
     'Must return a valid payment checkout URL'
   );
 });
