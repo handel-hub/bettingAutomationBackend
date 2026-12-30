@@ -514,13 +514,27 @@ export async function authenticate(email, password, machineId, protocolVersion, 
       const appSeats = Number(seatCountRes.rows[0]?.app_seats || 0);
 
       if (license && (machineSeats + appSeats) >= maxSeats) {
-        return {
-          _seatLimitExceeded: {
-            accountId: account.account_id,
-            maxMachines: maxSeats,
-            requestingMachineId: null,
-          }
-        };
+        // Row-lock account to prevent concurrent seat limit bypass (matches desktop path).
+        await client.query('SELECT account_id FROM accounts WHERE account_id = $1 FOR UPDATE', [account.account_id]);
+        const seatCheck = await enforceSeatLimitWithDormancyReclamation(
+          client,
+          account.account_id,
+          maxSeats,
+          null,
+          process.env.DORMANT_MACHINE_THRESHOLD || '1 hour'
+        );
+        if (!seatCheck.allowed) {
+          return {
+            _seatLimitExceeded: {
+              accountId: account.account_id,
+              maxMachines: maxSeats,
+              requestingMachineId: null,
+            }
+          };
+        }
+        if (seatCheck.evictedMachineIds?.length) {
+          evictedMachineIds.push(...seatCheck.evictedMachineIds);
+        }
       }
 
       if (deviceId) {
