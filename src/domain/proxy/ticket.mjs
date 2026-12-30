@@ -1,7 +1,7 @@
 // @ts-check
 import crypto from 'node:crypto';
 
-export const DEFAULT_WISP_TICKET_TTL_SECONDS = 60;
+export const DEFAULT_WISP_TICKET_TTL_SECONDS = 300;
 
 /**
  * Resolves the HMAC secret used to sign/verify short-lived Wisp relay tickets.
@@ -34,7 +34,8 @@ export function getWispTicketKeyFingerprint(env = process.env) {
  * @returns {{ ticket: string, expiresAt: string, ttlSeconds: number, jti: string }}
  */
 export function mintWispTicket(input, env = process.env) {
-  const ttlSeconds = Math.min(300, Math.max(15, Number(input.ttlSeconds) || DEFAULT_WISP_TICKET_TTL_SECONDS));
+  const configuredDefault = Number(env.WISP_TICKET_TTL_SECONDS) || DEFAULT_WISP_TICKET_TTL_SECONDS;
+  const ttlSeconds = Math.min(300, Math.max(15, Number(input.ttlSeconds) || configuredDefault));
   const nowSec = Math.floor(Date.now() / 1000);
   const expSec = nowSec + ttlSeconds;
   const jti = crypto.randomUUID();
