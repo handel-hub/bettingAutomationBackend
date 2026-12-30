@@ -281,13 +281,13 @@ export async function errorHandler(err, req, res, next) {
       category = 'CONFLICT';
       retryable = false;
       message = 'A resource with these unique attributes already exists';
-    } else if (err.code === '22P02') {
+    } else if (err.code === '22P02' || err.code === '23514') {
       statusCode = 400;
       code = 'BE_VAL_SCHEMA_VIOLATION';
       legacyCode = 'INVALID_FORMAT';
       category = 'VALIDATION';
       retryable = false;
-      message = 'Invalid identifier or input format';
+      message = err.code === '23514' ? 'Input violates allowed domain constraints' : 'Invalid identifier or input format';
     } else if (errText.includes('UNAUTHORIZED') || statusCode === 401) {
       statusCode = 401;
       code = err.code || 'BE_AUTH_UNAUTHORIZED';

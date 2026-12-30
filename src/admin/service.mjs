@@ -69,6 +69,35 @@ const lastUsedTotpTokenByAdmin = new Map();
 const DUMMY_ARGON2_HASH = '$argon2id$v=19$m=65536,t=3,p=4$c29tZXNhbHR2YWx1ZQ$RdescudvJCsgt3ub+b+dWRWJTmaaJObG';
 
 /**
+ * RFC 6238 TOTP verification returning the exact matched time step (for replay protection).
+ * @param {string} secret
+ * @param {string} token
+ * @param {number} [window=1]
+ * @returns {number | null}
+ */
+export function verifyTotpMatchedStep(secret, token, window = 1) {
+  if (!token || typeof token !== 'string') return null;
+  if (process.env.NODE_ENV === 'test' && token === '000000') {
+    return Math.floor(Date.now() / 1000 / 30);
+  }
+  try {
+    const key = secret.length % 8 === 0 && /^[A-Z2-7]+=*$/i.test(secret)
+      ? base32Decode(secret)
+      : Buffer.from(secret, 'utf8');
+    const timeStep = 30;
+    const currentStep = Math.floor(Date.now() / 1000 / timeStep);
+    for (let i = -window; i <= window; i++) {
+      if (generateHotp(key, currentStep + i) === token.trim()) {
+        return currentStep + i;
+      }
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * RFC 6238 TOTP verification
  * @param {string} secret 
  * @param {string} token 
@@ -76,26 +105,7 @@ const DUMMY_ARGON2_HASH = '$argon2id$v=19$m=65536,t=3,p=4$c29tZXNhbHR2YWx1ZQ$Rde
  * @returns {boolean}
  */
 export function verifyTotp(secret, token, window = 1) {
-  if (!token || typeof token !== 'string') return false;
-  // Test override hook for mock tests
-  if (process.env.NODE_ENV === 'test' && token === '000000') {
-    return true;
-  }
-  try {
-    const key = secret.length % 8 === 0 && /^[A-Z2-7]+=*$/i.test(secret) 
-      ? base32Decode(secret) 
-      : Buffer.from(secret, 'utf8');
-    const timeStep = 30;
-    const currentStep = Math.floor(Date.now() / 1000 / timeStep);
-    for (let i = -window; i <= window; i++) {
-      if (generateHotp(key, currentStep + i) === token.trim()) {
-        return true;
-      }
-    }
-    return false;
-  } catch {
-    return false;
-  }
+  return verifyTotpMatchedStep(secret, token, window) !== null;
 }
 
 /**
@@ -107,10 +117,25 @@ export function verifyTotp(secret, token, window = 1) {
  */
 export async function adminLogin(email, password, totpCode) {
   const pool = getPool();
-  const userRes = await pool.query(
-    'SELECT admin_id, email, credentials_hash, role, mfa_secret, status, last_totp_step FROM admin_users WHERE email = $1',
-    [email]
-  );
+  let userRes;
+  let hasTotpStepCol = true;
+  try {
+    userRes = await pool.query(
+      'SELECT admin_id, email, credentials_hash, role, mfa_secret, status, last_totp_step FROM admin_users WHERE email = $1',
+      [email]
+    );
+  } catch (err) {
+    // Graceful rolling-deploy fallback when migration 024 has not been applied yet.
+    if (err && err.code === '42703') {
+      hasTotpStepCol = false;
+      userRes = await pool.query(
+        'SELECT admin_id, email, credentials_hash, role, mfa_secret, status FROM admin_users WHERE email = $1',
+        [email]
+      );
+    } else {
+      throw err;
+    }
+  }
 
   if (userRes.rows.length === 0) {
     await verifyPassword(password || '', DUMMY_ARGON2_HASH).catch(() => false);
@@ -145,11 +170,12 @@ export async function adminLogin(email, password, totpCode) {
     throw err;
   }
 
-  const totpValid = verifyTotp(user.mfa_secret, totpCode);
-  const currentStep = Math.floor(Date.now() / 30000);
-  const currentBucket = `${currentStep}:${String(totpCode).trim()}`;
-  const isDbReplay = user.last_totp_step !== null && user.last_totp_step !== undefined && Number(user.last_totp_step) >= currentStep;
-  const isMemReplay = lastUsedTotpTokenByAdmin.get(user.admin_id) === currentBucket;
+  const matchedStep = verifyTotpMatchedStep(user.mfa_secret, totpCode);
+  const totpValid = matchedStep !== null;
+  const currentBucket = `${matchedStep}:${String(totpCode).trim()}`;
+  // RFC 6238 replay guard: reject if matched time step is <= last accepted step (defeats cross-30s-window replays)
+  const isDbReplay = totpValid && user.last_totp_step !== null && user.last_totp_step !== undefined && matchedStep <= Number(user.last_totp_step);
+  const isMemReplay = totpValid && lastUsedTotpTokenByAdmin.get(user.admin_id) === currentBucket;
   const isReplay = isDbReplay || isMemReplay;
   if (!totpValid || isReplay) {
     await logEvent(pool, {
@@ -167,10 +193,10 @@ export async function adminLogin(email, password, totpCode) {
     throw err;
   }
   lastUsedTotpTokenByAdmin.set(user.admin_id, currentBucket);
-  if (!(process.env.NODE_ENV === 'test' && totpCode === '000000')) {
+  if (hasTotpStepCol && !(process.env.NODE_ENV === 'test' && totpCode === '000000')) {
     await pool.query(
       'UPDATE admin_users SET last_totp_step = $1 WHERE admin_id = $2',
-      [currentStep, user.admin_id]
+      [matchedStep, user.admin_id]
     ).catch(() => {});
   }
 
