@@ -1,0 +1,57 @@
+name: Backend CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: ci_postgres_password
+          POSTGRES_DB: handel_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    env:
+      NODE_ENV: test
+      DATABASE_URL: postgres://postgres:ci_postgres_password@127.0.0.1:5432/handel_ci
+      KMS_LOCAL_SECRET: ci-kms-local-secret-minimum-32-chars!!
+      WISP_TICKET_SECRET: ci-wisp-ticket-secret-minimum-32-chars!!
+      FLW_WEBHOOK_SECRET_HASH: ci_test_webhook_hash
+      ALLOW_TEST_PAYMENT_STUB: 'true'
+      PAYMENT_PROVIDER: stub
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run database migrations
+        run: npm run migrate
+
+      - name: Run ecosystem E2E sync test
+        run: node --test tests/ecosystem-e2e-sync.test.mjs
+
+      - name: Run full test suite
+        run: npm test
