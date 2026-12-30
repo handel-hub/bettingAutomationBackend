@@ -51,8 +51,11 @@ before(async () => {
   const pool = getPool();
   // Reset circuit breaker so tests that run revocation are not blocked
   await pool.query('DELETE FROM revocation_circuit_breaker');
-  // Ensure tester account is ACTIVE and has generous machine limit for test setup
-  await pool.query("UPDATE accounts SET status = 'ACTIVE' WHERE account_id = $1", [TESTER_ACCOUNT_ID]);
+  // Ensure tester account is ACTIVE, verified, and has generous machine limit for test setup
+  await pool.query(
+    "UPDATE accounts SET status = 'ACTIVE', email_verified_at = COALESCE(email_verified_at, now()) WHERE account_id = $1",
+    [TESTER_ACCOUNT_ID]
+  );
   await pool.query(
     `UPDATE licenses
      SET status = 'VALID',
@@ -226,8 +229,21 @@ test('System-Wide Security Redesign Invariant Suite (SEC-INV-01 through SEC-INV-
   });
 
   await t.test('SEC-INV-03 (RC-03): Multi-tenant global_automation_configs isolation & WebSocket broadcast fail-closed', async () => {
+    const pool = getPool();
     const tenantA = crypto.randomUUID();
     const tenantB = crypto.randomUUID();
+
+    // Seed real accounts + valid license for tenantA (assertActiveLicense fails closed for unknown accounts)
+    await pool.query(
+      `INSERT INTO accounts (account_id, email, credentials_hash, status, email_verified_at)
+       VALUES ($1, $2, 'dummy', 'ACTIVE', now()), ($3, $4, 'dummy', 'ACTIVE', now())`,
+      [tenantA, `ta_${Date.now()}@sec.test`, tenantB, `tb_${Date.now()}@sec.test`]
+    );
+    await pool.query(
+      `INSERT INTO licenses (account_id, plan_id, status, capabilities, limits, expires_at)
+       VALUES ($1, 'pro', 'VALID', '["CAP_AUTOMATION_START"]'::jsonb, '{}'::jsonb, now() + interval '30 days')`,
+      [tenantA]
+    );
 
     await updateGlobalConfig(tenantA, 'pricing', { minOdds: 9.99, maxStake: 777 });
 
@@ -624,17 +640,60 @@ test('System-Wide Security Redesign Invariant Suite (SEC-INV-01 through SEC-INV-
     assert.strictEqual(authRes.license.signature.length, 128, 'Ed25519 signature must be 128 hex chars');
     assert.strictEqual(typeof authRes.license.key_version, 'number', 'license.key_version must be present');
 
+    // Restore active license if earlier REM-04 test left it REVOKED before testing checkout/verify
+    await pool.query(
+      `UPDATE licenses SET status = 'VALID', expires_at = now() + interval '30 days'
+       WHERE license_id = (
+         SELECT license_id FROM licenses WHERE account_id = $1 ORDER BY issued_at DESC LIMIT 1
+       )`,
+      [TESTER_ACCOUNT_ID]
+    );
+
     // 2. POST /api/v1/billing/checkout/verify returns signed Envelope V2 with signed license
-    const verifyRef = `ref-wb-verify-${crypto.randomUUID()}`;
-    initializePaymentAdapter('stub', { NODE_ENV: 'test', ALLOW_TEST_PAYMENT_STUB: 'true' });
-    const verifyRes = await fetch(`${baseUrl}/api/v1/billing/checkout/verify`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${authRes.sessionId}`
-      },
-      body: JSON.stringify({ reference: verifyRef, planId: 'pro' })
+    const verifyRef = `hdl_${TESTER_ACCOUNT_ID}_${crypto.randomBytes(6).toString('hex')}`;
+    const proRes = await pool.query(`SELECT monthly_price FROM subscription_plans WHERE LOWER(plan_id) = 'pro' LIMIT 1`);
+    const proPrice = Number(proRes.rows[0]?.monthly_price || 49000);
+    await pool.query(
+      `INSERT INTO checkout_sessions (
+         account_id, idempotency_key, reference, provider, plan_id, billing_interval,
+         expected_amount_minor, currency, status, expires_at
+       ) VALUES ($1, $2, $3, 'stub', 'pro', 'monthly', $4, 'NGN', 'REQUIRES_ACTION', now() + interval '1 hour')`,
+      [TESTER_ACCOUNT_ID, `idem_${verifyRef}`, verifyRef, Math.round(proPrice * 100)]
+    );
+    const { getProvider, setProvider } = await import('../src/domain/payment/provider.mjs');
+    const prevProvider = getProvider();
+    const stubProvider = initializePaymentAdapter('stub', { NODE_ENV: 'test', ALLOW_TEST_PAYMENT_STUB: 'true' });
+    setProvider({
+      ...stubProvider,
+      verifyTransaction: async (txRef) => ({
+        status: 'success',
+        data: {
+          id: `stub_tx_${txRef}`,
+          tx_ref: String(txRef),
+          status: 'successful',
+          amount: proPrice,
+          currency: 'NGN',
+          meta: {
+            account_id: TESTER_ACCOUNT_ID,
+            plan_id: 'pro',
+            billing_interval: 'monthly'
+          }
+        }
+      })
     });
+    let verifyRes;
+    try {
+      verifyRes = await fetch(`${baseUrl}/api/v1/billing/checkout/verify`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authRes.sessionId}`
+        },
+        body: JSON.stringify({ reference: verifyRef, planId: 'pro' })
+      });
+    } finally {
+      setProvider(prevProvider);
+    }
     assert.strictEqual(verifyRes.status, 200, 'Billing checkout verify must succeed');
     const verifyEnv = await verifyRes.json();
     assert.strictEqual(verifyEnv.version, 2, 'Billing checkout verify response must be wrapped in Envelope V2');

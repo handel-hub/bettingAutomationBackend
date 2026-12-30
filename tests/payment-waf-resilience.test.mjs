@@ -46,7 +46,7 @@ test('FlutterwaveAdapter: sanitizes HTML edge firewall error responses', async (
   }
 });
 
-test('FlutterwaveAdapter: rewrites 127.0.0.1 to localhost in payload redirect_url', async () => {
+test('FlutterwaveAdapter: preserves validated redirect_url origin verbatim (commit ebe6205)', async () => {
   const adapter = new FlutterwaveAdapter({ secretKey: 'test_key', baseUrl: 'http://127.0.0.1:9999' });
 
   let interceptedPayload = null;
@@ -77,8 +77,8 @@ test('FlutterwaveAdapter: rewrites 127.0.0.1 to localhost in payload redirect_ur
     assert.ok(interceptedPayload, 'Outbound fetch must be called');
     assert.strictEqual(
       interceptedPayload.redirect_url,
-      'http://localhost:3001/api/v1/billing/complete',
-      '127.0.0.1 must be rewritten to localhost to avoid Cloudflare WAF SSRF block'
+      'http://127.0.0.1:3001/api/v1/billing/complete',
+      'Validated redirect_url origin must be preserved verbatim (origin validation is enforced by return-url.mjs)'
     );
     assert.ok(hostedUrl.includes('test123'), 'Returns the hosted checkout link');
   } finally {

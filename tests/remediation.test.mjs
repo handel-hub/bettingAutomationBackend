@@ -41,7 +41,10 @@ before(async () => {
   // Clean up any test artifacts
   await pool.query("DELETE FROM machines WHERE descriptor->>'hostname' = 'remediation-test'");
 
-  // Ensure an active account with a valid license exists for scenario testing
+  // Ensure an active verified account with a valid license exists for scenario testing
+  await pool.query(
+    "UPDATE accounts SET email_verified_at = COALESCE(email_verified_at, now()) WHERE email = 'tester@bettingautomation.com'"
+  );
   const accRes = await pool.query(`
     SELECT a.account_id
     FROM accounts a
@@ -598,8 +601,8 @@ test('Audit Remediation Verification Suite (12 Core Scenarios)', async (t) => {
     const passwordHash = await hashPassword(password);
     const genHash = sha256(`acc-can10-${Date.now()}`);
     await pool.query(`
-      INSERT INTO accounts (account_id, email, credentials_hash, status, lockout_count, last_event_hash)
-      VALUES ($1, $2, $3, 'ACTIVE', 0, $4)
+      INSERT INTO accounts (account_id, email, credentials_hash, status, lockout_count, last_event_hash, email_verified_at)
+      VALUES ($1, $2, $3, 'ACTIVE', 0, $4, now())
     `, [accId, email, passwordHash, genHash]);
 
     // Issue a license with max_machines = 1

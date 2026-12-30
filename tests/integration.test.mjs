@@ -17,10 +17,26 @@ before(async () => {
   }
   const pool = getPool();
   await pool.query("DELETE FROM machines WHERE descriptor->>'hostname' = 'test-node-automated'");
+  await pool.query(
+    "UPDATE accounts SET email_verified_at = COALESCE(email_verified_at, now()) WHERE email = 'tester@bettingautomation.com'"
+  );
+  // Ensure tester has generous machine limit for this integration test
+  await pool.query(
+    `UPDATE licenses
+     SET status = 'VALID',
+         expires_at = now() + interval '30 days',
+         limits = jsonb_set(COALESCE(limits, '{}'::jsonb), '{max_machines}', '50')
+     WHERE license_id = (
+       SELECT license_id FROM licenses
+       WHERE account_id = (SELECT account_id FROM accounts WHERE email = 'tester@bettingautomation.com' LIMIT 1)
+       ORDER BY (status = 'VALID') DESC, issued_at DESC
+       LIMIT 1
+     )`
+  );
 });
 
 test('End-to-End Integration Flow: Auth -> Machine Registration -> Full Auth -> Paystack Checkout', async (t) => {
-  // 1. Initial Login (Unregistered Machine -> PARTIAL Session)
+  // 1. Initial Login (No machineId -> WEB session)
   const loginRes = await fetch(`${BASE_URL}/api/v1/auth/init`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -31,9 +47,10 @@ test('End-to-End Integration Flow: Auth -> Machine Registration -> Full Auth -> 
   });
   assert.strictEqual(loginRes.status, 200, 'Auth init should return 200');
   const loginEnvelope = await loginRes.json();
-  assert.strictEqual(loginEnvelope.payload.status, 'PARTIAL', 'Unregistered login should yield PARTIAL status');
+  assert.strictEqual(loginEnvelope.payload.status, 'AUTHENTICATED', 'Web login should yield AUTHENTICATED status');
+  assert.strictEqual(loginEnvelope.payload.sessionType, 'WEB', 'Login without machineId should yield WEB session');
   const partialSessionId = loginEnvelope.payload.sessionId;
-  assert.ok(partialSessionId, 'PARTIAL session ID must exist');
+  assert.ok(partialSessionId, 'Session ID must exist');
 
   // 2. Generate Client Ed25519 Key and Self-Sign Installation ID
   const clientKeyPair = crypto.generateKeyPairSync('ed25519');

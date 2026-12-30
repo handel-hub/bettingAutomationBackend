@@ -119,6 +119,8 @@ test('Stage 6: Checkout Hardening, Distributed Consistency, Reconciliation & Inv
     process.env.ALLOW_TEST_PAYMENT_STUB = 'true';
     process.env.PAYMENT_PROVIDER = 'paystack';
     process.env.DATABASE_URL = testUrl.toString();
+    process.env.CORS_ALLOWED_ORIGINS = 'https://app.handel.test';
+    process.env.SITE_URL = 'https://app.handel.test';
 
     const setupClient = new pg.Client({ connectionString: testUrl.toString() });
     await setupClient.connect();

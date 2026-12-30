@@ -31,8 +31,20 @@ after(async () => {
 });
 
 test('Flutterwave v3 Payment Gateway Test Suite', async (t) => {
+  const origNodeEnv = process.env.NODE_ENV;
+  const origAllowStub = process.env.ALLOW_TEST_PAYMENT_STUB;
+  const origFlwBase = process.env.FLW_BASE_URL;
   process.env.NODE_ENV = 'test';
   process.env.ALLOW_TEST_PAYMENT_STUB = 'true';
+  delete process.env.FLW_BASE_URL;
+  t.after(() => {
+    if (origNodeEnv === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = origNodeEnv;
+    if (origAllowStub === undefined) delete process.env.ALLOW_TEST_PAYMENT_STUB;
+    else process.env.ALLOW_TEST_PAYMENT_STUB = origAllowStub;
+    if (origFlwBase === undefined) delete process.env.FLW_BASE_URL;
+    else process.env.FLW_BASE_URL = origFlwBase;
+  });
 
   const secretHash = 'flw_test_secret_hash_xyz_789';
   const secretKey = 'FLWSECK_TEST-mock-key-123';

@@ -25,6 +25,33 @@ before(async () => {
   }
   const pool = getPool();
   await pool.query("DELETE FROM machines WHERE descriptor->>'hostname' = 'test-node-automated' OR descriptor->>'os' = 'win32'");
+  await pool.query(
+    "UPDATE accounts SET email_verified_at = COALESCE(email_verified_at, now()) WHERE email = 'tester@bettingautomation.com'"
+  );
+  // Ensure test suite never leaks calls to live payment providers
+  const { setProvider, getProvider } = await import('../src/domain/payment/provider.mjs');
+  const orig = getProvider();
+  const proRes = await pool.query(`SELECT monthly_price FROM subscription_plans WHERE LOWER(plan_id) = 'pro' LIMIT 1`);
+  const proMajor = Number(proRes.rows[0]?.monthly_price || 49000);
+  if (orig && !orig.__adversarialWrapped) {
+    setProvider({
+      ...orig,
+      __adversarialWrapped: true,
+      async verifyTransaction(ref) {
+        return {
+          status: 'success',
+          data: {
+            id: 777000 + Math.floor(Math.random() * 10000),
+            tx_ref: ref,
+            status: 'successful',
+            amount: proMajor,
+            charged_amount: proMajor,
+            currency: 'NGN'
+          }
+        };
+      },
+    });
+  }
 });
 
 test('Adversarial & Edge-Case Security Test Suite', async (t) => {
@@ -80,13 +107,13 @@ test('Adversarial & Edge-Case Security Test Suite', async (t) => {
     assert.strictEqual(isValid, true, 'Signature produced by KMS must verify against public key in DB');
   });
 
-  // 3. Scenario C: Unregistered Machine Onboarding (No FK Violation)
-  await t.test('Scenario C: Unregistered machine receives PARTIAL token without FK crash', async () => {
+  // 3. Scenario C: Unregistered Machine Rejected (Stage 5 fail-closed contract — no PARTIAL session)
+  await t.test('Scenario C: Unregistered machine is rejected with 403 MACHINE_NOT_FOUND without FK crash', async () => {
     const newMachineId = crypto.randomUUID();
-    const result = await authenticate('tester@bettingautomation.com', 'Password123!', newMachineId, 2, 'nonce-test');
-
-    assert.strictEqual(result.status, 'PARTIAL');
-    assert.ok(result.sessionId, 'Must issue a valid partial sessionId');
+    await assert.rejects(
+      () => authenticate('tester@bettingautomation.com', 'Password123!', newMachineId, 2, 'nonce-test'),
+      (err) => err && err.status === 403 && err.code === 'MACHINE_NOT_FOUND'
+    );
   });
 
   // 4. Scenario D: Session Renewal with numeric clientGeneration
@@ -165,32 +192,78 @@ test('Adversarial & Edge-Case Security Test Suite', async (t) => {
     // Clear any stale pending/processing events from earlier tests
     await pool.query("UPDATE outbox_events SET status = 'DELIVERED' WHERE status IN ('PENDING', 'PROCESSING')");
 
-    // Enqueue a charge.success outbox event for this new account
+    // Seed matching checkout_sessions row (required by Stage 2 fail-closed redemption invariant)
     const idempotencyKey = `evt-pay-${Date.now()}`;
+    const ref = `ref-first-time-${Date.now()}`;
+    const proRes = await pool.query(`SELECT monthly_price FROM subscription_plans WHERE LOWER(plan_id) = 'pro' LIMIT 1`);
+    const proPrice = Number(proRes.rows[0]?.monthly_price || 49000);
+    const proMinor = Math.round(proPrice * 100);
+    const { setProvider, getProvider } = await import('../src/domain/payment/provider.mjs');
+    const prevProv = getProvider();
+    const activeProvName = 'paystack';
+    const txId = `888001_${Date.now()}`;
+    await pool.query(
+      `INSERT INTO checkout_sessions (
+         account_id, idempotency_key, reference, provider, plan_id, billing_interval,
+         expected_amount_minor, currency, status, expires_at
+       ) VALUES ($1, $2, $3, $4, 'pro', 'monthly', $5, 'NGN', 'REQUIRES_ACTION', now() + interval '1 hour')`,
+      [newAccId, `idem_${ref}`, ref, activeProvName, proMinor]
+    );
     await pool.query(`
       INSERT INTO outbox_events (event_type, payload, idempotency_key, status)
-      VALUES ('charge.success', $1, $2, 'PENDING')
+      VALUES ($3, $1, $2, 'PENDING')
     `, [JSON.stringify({
+      provider: activeProvName,
       data: {
-        reference: `ref-first-time-${Date.now()}`,
-        amount: 1000000,
+        id: txId,
+        reference: ref,
+        status: 'success',
+        amount: proMinor,
+        currency: 'NGN',
         metadata: {
           account_id: newAccId,
-          plan_id: 'PRO'
+          plan_id: 'pro',
+          billing_interval: 'monthly'
         }
       }
-    }), idempotencyKey]);
+    }), idempotencyKey, 'charge.success']);
 
-    // Claim and process via Outbox Worker
-    const event = await claimNextEvent();
-    assert.ok(event, 'Must claim the pending outbox event');
-    assert.strictEqual(event.idempotency_key, idempotencyKey);
+    // Use a local test verification stub so Scenario F never hits live Paystack/Flutterwave APIs
+    setProvider({
+      ...prevProv,
+      verifyTransaction: async () => ({
+        status: true,
+        message: 'Verification successful',
+        data: {
+          id: txId,
+          reference: ref,
+          status: 'success',
+          domain: 'test',
+          amount: proMinor,
+          currency: 'NGN',
+          metadata: {
+            account_id: newAccId,
+            plan_id: 'pro',
+            billing_interval: 'monthly'
+          }
+        }
+      })
+    });
 
-    const success = await processOutboxEvent(event);
-    assert.strictEqual(success, true, 'Outbox processing must succeed');
+    try {
+      // Claim and process via Outbox Worker
+      const event = await claimNextEvent();
+      assert.ok(event, 'Must claim the pending outbox event');
+      assert.strictEqual(event.idempotency_key, idempotencyKey);
 
-    // Complete the event
-    await completeEvent(event.event_id, true);
+      const success = await processOutboxEvent(event);
+      assert.strictEqual(success, true, 'Outbox processing must succeed');
+
+      // Complete the event
+      await completeEvent(event.event_id, true);
+    } finally {
+      setProvider(prevProv);
+    }
 
     // Verify subscription was created and is ACTIVE
     const subRes = await pool.query('SELECT * FROM subscriptions WHERE account_id = $1', [newAccId]);
