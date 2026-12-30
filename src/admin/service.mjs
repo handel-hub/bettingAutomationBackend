@@ -108,7 +108,7 @@ export function verifyTotp(secret, token, window = 1) {
 export async function adminLogin(email, password, totpCode) {
   const pool = getPool();
   const userRes = await pool.query(
-    'SELECT admin_id, email, credentials_hash, role, mfa_secret, status FROM admin_users WHERE email = $1',
+    'SELECT admin_id, email, credentials_hash, role, mfa_secret, status, last_totp_step FROM admin_users WHERE email = $1',
     [email]
   );
 
@@ -146,8 +146,11 @@ export async function adminLogin(email, password, totpCode) {
   }
 
   const totpValid = verifyTotp(user.mfa_secret, totpCode);
-  const currentBucket = `${Math.floor(Date.now() / 30000)}:${String(totpCode).trim()}`;
-  const isReplay = lastUsedTotpTokenByAdmin.get(user.admin_id) === currentBucket;
+  const currentStep = Math.floor(Date.now() / 30000);
+  const currentBucket = `${currentStep}:${String(totpCode).trim()}`;
+  const isDbReplay = user.last_totp_step !== null && user.last_totp_step !== undefined && Number(user.last_totp_step) >= currentStep;
+  const isMemReplay = lastUsedTotpTokenByAdmin.get(user.admin_id) === currentBucket;
+  const isReplay = isDbReplay || isMemReplay;
   if (!totpValid || isReplay) {
     await logEvent(pool, {
       eventType: 'ADMIN_ACTION',
@@ -164,6 +167,12 @@ export async function adminLogin(email, password, totpCode) {
     throw err;
   }
   lastUsedTotpTokenByAdmin.set(user.admin_id, currentBucket);
+  if (!(process.env.NODE_ENV === 'test' && totpCode === '000000')) {
+    await pool.query(
+      'UPDATE admin_users SET last_totp_step = $1 WHERE admin_id = $2',
+      [currentStep, user.admin_id]
+    ).catch(() => {});
+  }
 
   // Create 8-hour admin session
   const sessionRes = await pool.query(

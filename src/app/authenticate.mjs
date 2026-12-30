@@ -15,7 +15,7 @@ import {
   classifyCloneConflict
 } from '../domain/machine/repository.mjs';
 import { getPool } from '../persistence/connection.mjs';
-import { getMachineSessionPolicy, getWebSessionPolicy } from '../config/session-policy.mjs';
+import { getMachineSessionPolicy, getWebSessionPolicy, getOperationalAppSessionPolicy } from '../config/session-policy.mjs';
 
 
 // Pre-computed fixed Argon2id hash to ensure constant-time verification when account is not found (defeats timing oracles)
@@ -207,7 +207,9 @@ export async function authenticate(email, password, machineId, protocolVersion, 
 
     const hasExplicitMachineId = machineId !== undefined && machineId !== null;
     const hasMachineProof = machineProof !== undefined && machineProof !== null;
-    const isDesktopRequest = options?.authIntent === 'DESKTOP' || hasExplicitMachineId || hasMachineProof;
+    const requestedIntent = String(options?.authIntent || '').toUpperCase();
+    const isDesktopRequest = requestedIntent === 'DESKTOP' || hasExplicitMachineId || hasMachineProof;
+    const isOperationalAppRequest = !isDesktopRequest && (requestedIntent === 'WEB_APP' || requestedIntent === 'ANDROID');
 
     if (isDesktopRequest) {
       const validMachineIdFormat =
@@ -478,8 +480,85 @@ export async function authenticate(email, password, machineId, protocolVersion, 
         err.code = 'MACHINE_NOT_FOUND';
         return { _authFailedError: err };
       }
+    } else if (isOperationalAppRequest) {
+      // Operational App session (HANDEL Web App 'WEB_APP' or future 'ANDROID').
+      // Shares the SAME access tier and unified operational seat pool as DESKTOP.
+      isPartial = false;
+      const appSessionType = requestedIntent === 'ANDROID' ? 'ANDROID' : 'WEB_APP';
+      const appPolicy = getOperationalAppSessionPolicy(appSessionType);
+      issuedSessionPolicy = appPolicy;
+
+      // Row-lock account to serialize unified operational seat checks
+      await client.query('SELECT account_id FROM accounts WHERE account_id = $1 FOR UPDATE', [account.account_id]);
+
+      license = await getActiveLicenseForAuth(client, account.account_id, null);
+      const latestLicense = license || await findLatestByAccount(client, account.account_id);
+      capabilities = computeCapabilities(license);
+      const maxSeats = Number(license?.limits?.max_machines || license?.limits?.maxSeats || process.env.SEAT_LIMIT_MAX || 1);
+      const deviceId = options?.deviceId || null;
+      const deviceName = options?.deviceName || `${appSessionType} Device`;
+
+      const seatCountRes = await client.query(
+        `SELECT
+           (SELECT COUNT(*)::int FROM machines WHERE account_id = $1 AND status != 'REVOKED') AS machine_seats,
+           (SELECT COUNT(DISTINCT COALESCE(device_id, session_id::text))::int
+              FROM sessions
+             WHERE account_id = $1
+               AND session_type IN ('WEB_APP', 'ANDROID')
+               AND status = 'AUTHENTICATED'
+               AND expires_at > now()
+               AND ($2::text IS NULL OR device_id IS DISTINCT FROM $2)) AS app_seats`,
+        [account.account_id, deviceId]
+      );
+      const machineSeats = Number(seatCountRes.rows[0]?.machine_seats || 0);
+      const appSeats = Number(seatCountRes.rows[0]?.app_seats || 0);
+
+      if (license && (machineSeats + appSeats) >= maxSeats) {
+        return {
+          _seatLimitExceeded: {
+            accountId: account.account_id,
+            maxMachines: maxSeats,
+            requestingMachineId: null,
+          }
+        };
+      }
+
+      if (deviceId) {
+        await client.query(
+          `UPDATE sessions
+           SET status = 'REVOKED', updated_at = now()
+           WHERE account_id = $1 AND session_type = $2 AND device_id = $3 AND status = 'AUTHENTICATED'`,
+          [account.account_id, appSessionType, deviceId]
+        );
+      }
+
+      const appSessRes = await client.query(
+        `INSERT INTO sessions (
+           account_id, machine_id, session_type, status,
+           session_generation, renew_after, expires_at,
+           device_id, device_name, last_client_ip, client_version
+         )
+         VALUES ($1, NULL, $2, 'AUTHENTICATED', 1, $3, $4, $5, $6, $7::inet, $8)
+         RETURNING session_id`,
+        [
+          account.account_id,
+          appSessionType,
+          appPolicy.renewAfter,
+          appPolicy.expiresAt,
+          deviceId,
+          deviceName,
+          options?.clientIp || null,
+          options?.clientVersion || null,
+        ]
+      );
+      sessionId = appSessRes.rows[0].session_id;
+
+      if (!license && latestLicense) {
+        license = latestLicense;
+      }
     } else {
-      // No machine ID provided -> persist a WEB session in PostgreSQL (INT-001)
+      // Portal Frontend session (session_type = 'WEB').
+      // Non-operational: NEVER consumes an operational trading seat.
       isPartial = false;
       const webPolicy = getWebSessionPolicy();
       issuedSessionPolicy = webPolicy;
@@ -544,6 +623,7 @@ export async function authenticate(email, password, machineId, protocolVersion, 
         renewAfter: issuedSessionPolicy.renewAfter.toISOString(),
       } : {}),
       nonceValidated: true,
+      webAppAllowed: Boolean(hasValidLicense && capabilities.includes('CAP_WEB_ACCESS')),
       license: signedLicense,
       capabilities,
       graceToken,

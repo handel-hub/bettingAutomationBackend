@@ -20,6 +20,9 @@ router.post('/init', ipRateLimiter, authAccountRateLimiter, async (req, res, nex
       machineProof,
       clientType,
       sessionType,
+      deviceId,
+      deviceName,
+      clientVersion,
     } = payload;
 
     const hasExplicitMachineId =
@@ -33,6 +36,9 @@ router.post('/init', ipRateLimiter, authAccountRateLimiter, async (req, res, nex
       hasMachineProof ||
       requestedType === 'DESKTOP' ||
       requestedType === 'MACHINE';
+    const resolvedAuthIntent = isDesktopIntent
+      ? 'DESKTOP'
+      : (requestedType === 'WEB_APP' || requestedType === 'ANDROID' ? requestedType : 'WEB');
 
     if (!email || !password) {
       const err = /** @type {any} */ (new Error('Missing credentials'));
@@ -48,7 +54,13 @@ router.post('/init', ipRateLimiter, authAccountRateLimiter, async (req, res, nex
       protocolVersion || 2,
       clientNonce || 'dummy',
       machineProof || null,
-      { authIntent: isDesktopIntent ? 'DESKTOP' : 'WEB' }
+      {
+        authIntent: resolvedAuthIntent,
+        deviceId: typeof deviceId === 'string' && deviceId.trim() ? deviceId.trim().slice(0, 128) : null,
+        deviceName: typeof deviceName === 'string' && deviceName.trim() ? deviceName.trim().slice(0, 120) : null,
+        clientVersion: typeof clientVersion === 'string' && clientVersion.trim() ? clientVersion.trim().slice(0, 40) : null,
+        clientIp: req.ip || null,
+      }
     );
     
     const responsePayload = {

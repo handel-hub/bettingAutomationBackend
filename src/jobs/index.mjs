@@ -7,6 +7,7 @@ import { cleanupStaleTransfers } from './transfer-cleanup.mjs';
 import { verifyAuditChain } from './audit-verification.mjs';
 import { syncLicenses } from './license-sync.mjs';
 import { purgeExpiredAccountDeletions } from './account-deletion-purge.mjs';
+import { purgeExpiredClientDiagLogs } from './client-diag-purge.mjs';
 import {
   runPendingCheckoutSweep,
   runPendingRefundSweep,
@@ -24,6 +25,7 @@ export function initializeJobs() {
   registerJob('audit-verification', 15 * 60 * 1000, verifyAuditChain); // every 15 mins
   registerJob('license-sync', 60 * 60 * 1000, syncLicenses); // every 1 hour
   registerJob('account-deletion-purge', 60 * 60 * 1000, () => purgeExpiredAccountDeletions()); // every 1 hour
+  registerJob('client-diag-purge', 24 * 60 * 60 * 1000, (client) => purgeExpiredClientDiagLogs(client, 14)); // daily (14d retention)
   
   startScheduler();
 }

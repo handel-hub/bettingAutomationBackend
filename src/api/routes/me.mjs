@@ -9,6 +9,54 @@ import {
 
 const router = express.Router();
 
+router.get('/entitlements', operatorAuth, async (req, res, next) => {
+  try {
+    const accountId = req.accountId;
+    const pool = getPool();
+    const { getSystemEpoch } = await import('../../domain/system/epoch-store.mjs');
+    const { computeCapabilities } = await import('../../domain/authorization/service.mjs');
+
+    const licRes = await pool.query(
+      `SELECT license_id, plan_id, status, capabilities, limits, expires_at, license_revision
+       FROM licenses
+       WHERE account_id = $1 AND status = 'VALID' AND (expires_at IS NULL OR expires_at > now())
+       ORDER BY issued_at DESC
+       LIMIT 1`,
+      [accountId]
+    );
+    const license = licRes.rows[0] || null;
+    const capabilities = license ? computeCapabilities(license) : [];
+    const hasAccess = Boolean(license);
+    const webAppAllowed = Boolean(hasAccess && capabilities.includes('CAP_WEB_ACCESS'));
+    const limits = license?.limits && typeof license.limits === 'object' ? license.limits : {};
+    const maxSeats = Number(limits.max_machines || limits.maxSeats || process.env.SEAT_LIMIT_MAX || 1);
+
+    res.setHeader('Cache-Control', 'no-store');
+    return res.status(200).json({
+      accountId,
+      sessionType: req.sessionType || 'WEB',
+      clientClass: req.clientClass || 'PORTAL',
+      hasAccess,
+      webAppAllowed,
+      status: hasAccess ? 'VALID' : 'PAYMENT_REQUIRED',
+      planId: license ? license.plan_id : 'none',
+      capabilities,
+      limits,
+      maxSeats,
+      serverEpoch: getSystemEpoch(),
+      license: license ? {
+        id: license.license_id,
+        planId: license.plan_id,
+        status: license.status,
+        expiresAt: license.expires_at ? new Date(license.expires_at).toISOString() : null,
+        entitlementVersion: license.license_revision || 1,
+      } : null,
+    });
+  } catch (err) {
+    return next(err);
+  }
+});
+
 router.get('/', operatorAuth, async (req, res, next) => {
   try {
     const accountId = req.accountId;

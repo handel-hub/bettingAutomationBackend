@@ -69,3 +69,28 @@ export function getMachineSessionPolicy(nowMs = Date.now(), env = process.env) {
     expiresAt: new Date(nowMs + lifetimeMs),
   };
 }
+
+/**
+ * Authoritative policy for Operational App sessions without native machine binding
+ * (HANDEL Web App 'WEB_APP' and future 'ANDROID' bearer-mode sessions).
+ * Shares the same sliding 2h operational lifetime window as Desktop machines.
+ *
+ * @param {'WEB_APP' | 'ANDROID'} [sessionType='WEB_APP']
+ * @param {number} [nowMs]
+ * @param {NodeJS.ProcessEnv} [env]
+ */
+export function getOperationalAppSessionPolicy(sessionType = 'WEB_APP', nowMs = Date.now(), env = process.env) {
+  const lifetimeMs = resolveSessionLifetimeMs(
+    env.WEB_APP_SESSION_LIFETIME_MS || env.MACHINE_SESSION_LIFETIME_MS,
+    DEFAULT_MACHINE_SESSION_LIFETIME_MS,
+    'WEB_APP_SESSION_LIFETIME_MS'
+  );
+  const renewAfterMs = Math.floor(lifetimeMs / 2);
+  return {
+    sessionType,
+    lifetimeMs,
+    renewAfterMs,
+    renewAfter: new Date(nowMs + renewAfterMs),
+    expiresAt: new Date(nowMs + lifetimeMs),
+  };
+}

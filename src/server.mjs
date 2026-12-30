@@ -38,6 +38,8 @@ import injectorsRouter from './api/routes/injectors.mjs';
 import meRouter from './api/routes/me.mjs';
 import appsRouter from './api/routes/apps.mjs';
 import downloadsRouter from './api/routes/downloads.mjs';
+import proxyRouter from './api/routes/proxy.mjs';
+import vaultRouter from './api/routes/vault.mjs';
 import { initWebSocketServer, closeWebSocketServer } from './websocket/server.mjs';
 import { startWorker, stopWorker } from './outbox/worker.mjs';
 import { initializeJobs } from './jobs/index.mjs';
@@ -148,6 +150,8 @@ app.use('/api/v1/apps', appsRouter);
 app.use('/apps', appsRouter);
 app.use('/api/v1/downloads', downloadsRouter);
 app.use('/downloads', downloadsRouter);
+app.use('/api/v1/proxy', proxyRouter);
+app.use('/api/v1/vault', vaultRouter);
 
 // Deep Health & Metrics Endpoints
 app.get('/health', (req, res) => {
