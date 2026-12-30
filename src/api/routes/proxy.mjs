@@ -2,7 +2,7 @@
 import { Router } from 'express';
 import { requireWebAppSession } from '../middleware/operator-auth.mjs';
 import { assertActiveLicense } from '../../domain/licensing/service.mjs';
-import { mintWispTicket } from '../../domain/proxy/ticket.mjs';
+import { mintWispTicket, getWispTicketKeyFingerprint } from '../../domain/proxy/ticket.mjs';
 
 const router = Router();
 
@@ -31,7 +31,10 @@ router.post('/ticket', requireWebAppSession, async (req, res, next) => {
     });
 
     res.setHeader('Cache-Control', 'no-store');
-    return res.status(200).json(minted);
+    return res.status(200).json({
+      ...minted,
+      ticketKeyFingerprint: getWispTicketKeyFingerprint(),
+    });
   } catch (err) {
     return next(err);
   }

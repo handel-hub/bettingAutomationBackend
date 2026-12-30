@@ -21,6 +21,10 @@ function getTicketSigningKey(env = process.env) {
   return crypto.createHash('sha256').update(`handel-wisp-ticket:${fallback}`).digest();
 }
 
+export function getWispTicketKeyFingerprint(env = process.env) {
+  return crypto.createHash('sha256').update(getTicketSigningKey(env)).digest('hex').slice(0, 8);
+}
+
 /**
  * Mints a compact, stateless HMAC-SHA256 signed Wisp relay ticket.
  * Format: base64url(payloadJson).base64url(signature)
