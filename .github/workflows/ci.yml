@@ -50,6 +50,9 @@ jobs:
       - name: Run database migrations
         run: npm run migrate
 
+      - name: Seed database
+        run: npm run seed
+
       - name: Run ecosystem E2E sync test
         run: node --test tests/ecosystem-e2e-sync.test.mjs
 
