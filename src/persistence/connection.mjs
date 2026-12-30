@@ -99,12 +99,23 @@ function installQueryWrappers() {
   };
 }
 
+function parsePositiveIntEnv(name, fallback) {
+  const raw = process.env[name];
+  if (!raw) return fallback;
+  const parsed = Number(raw);
+  return Number.isInteger(parsed) && parsed > 0 ? parsed : fallback;
+}
+
 export function getPool() {
   if (!pool) {
     installQueryWrappers();
     const config = loadConfig();
     pool = new Pool({
       connectionString: config.DATABASE_URL,
+      max: parsePositiveIntEnv('PG_POOL_MAX', 20),
+      connectionTimeoutMillis: parsePositiveIntEnv('PG_CONNECTION_TIMEOUT_MS', 5000),
+      idleTimeoutMillis: parsePositiveIntEnv('PG_IDLE_TIMEOUT_MS', 30000),
+      statement_timeout: parsePositiveIntEnv('PG_STATEMENT_TIMEOUT_MS', 10000),
     });
 
     pool.on('error', (err) => {

@@ -1,7 +1,7 @@
 // @ts-check
 import { Router } from 'express';
 import { z } from 'zod';
-import { operatorAuth } from '../middleware/operator-auth.mjs';
+import { requireDesktopSession } from '../middleware/operator-auth.mjs';
 import { verifyAdminSession } from '../../admin/service.mjs';
 import {
   hasActiveLicense,
@@ -25,7 +25,7 @@ const RegisterInjectorSchema = z.object({
 });
 
 // GET /api/v1/injectors/latest?appVersion=1.0.0
-router.get('/latest', operatorAuth, async (req, res, next) => {
+router.get('/latest', requireDesktopSession, async (req, res, next) => {
   try {
     // @ts-ignore
     const accountId = req.accountId;

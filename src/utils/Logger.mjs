@@ -5,7 +5,7 @@ import pino from 'pino';
 import { getContext } from './context.mjs';
 
 const isProduction = process.env.NODE_ENV === 'production';
-const isTest = process.env.NODE_ENV === 'test';
+const shouldRedact = isProduction || process.env.LOG_REDACT === 'true';
 const logLevel = process.env.LOG_LEVEL || (isProduction ? 'info' : 'debug');
 
 const logsDir = fileURLToPath(new URL('../../logs', import.meta.url));
@@ -32,21 +32,33 @@ const streams = [
 export const rootLogger = pino(
   {
     level: logLevel,
-    ...(isProduction
+    ...(shouldRedact
       ? {
           redact: {
             paths: [
               'password',
               'currentPassword',
               'newPassword',
+              'accountPassword',
+              'accountPin',
+              'pin',
+              'account_password_encrypted',
+              'account_pin_encrypted',
               'token',
+              'recoveryToken',
+              'wispTicket',
+              'ticket',
               'code',
               'presignedUrl',
               'url',
               'credentials_hash',
               'req.headers.authorization',
               '*.password',
+              '*.accountPassword',
+              '*.accountPin',
+              '*.pin',
               '*.token',
+              '*.recoveryToken',
             ],
             censor: '[REDACTED]',
           },

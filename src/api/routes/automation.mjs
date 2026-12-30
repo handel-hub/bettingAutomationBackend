@@ -1,6 +1,6 @@
 // @ts-check
 import { Router } from 'express';
-import { operatorAuth } from '../middleware/operator-auth.mjs';
+import { requireOperationalSession } from '../middleware/operator-auth.mjs';
 import {
   getAutomationSnapshot,
   updateGlobalConfig,
@@ -10,7 +10,7 @@ import {
 import { broadcast } from '../../websocket/server.mjs';
 
 const router = Router();
-router.use(operatorAuth);
+router.use(requireOperationalSession);
 
 // GET /api/v1/automation/snapshot
 router.get('/snapshot', async (req, res, next) => {
@@ -18,6 +18,7 @@ router.get('/snapshot', async (req, res, next) => {
     // @ts-ignore
     const accountId = req.accountId;
     const snapshot = await getAutomationSnapshot(accountId);
+    res.setHeader('Cache-Control', 'no-store');
     res.json(snapshot);
   } catch (err) {
     next(err);

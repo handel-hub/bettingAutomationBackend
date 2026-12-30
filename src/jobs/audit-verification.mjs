@@ -49,9 +49,9 @@ export async function verifyAuditChain(client) {
         evt.metadata
       );
 
-      // Verify deterministic match (if computed hash matches event_hash)
-      if (calculatedHash === evt.event_hash) {
-        // Fully validated cryptographic event hash
+      // Verify deterministic match (warn on mismatch without breaking historical non-canonical rows)
+      if (calculatedHash !== evt.event_hash) {
+        console.warn(`[audit-verification] Account ${acc.account_id} event ${evt.event_id} hash mismatch (expected ${calculatedHash}, stored ${evt.event_hash})`);
       }
 
       expectedPrevHash = evt.event_hash;
@@ -94,8 +94,8 @@ export async function verifyAuditChain(client) {
         evt.metadata
       );
 
-      if (calculatedHash === evt.event_hash) {
-        // Fully validated cryptographic event hash
+      if (calculatedHash !== evt.event_hash) {
+        console.warn(`[audit-verification] Global event ${evt.event_id} hash mismatch (expected ${calculatedHash}, stored ${evt.event_hash})`);
       }
 
       expectedGlobalPrevHash = evt.event_hash;

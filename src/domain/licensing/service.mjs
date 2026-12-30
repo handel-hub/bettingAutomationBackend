@@ -76,24 +76,12 @@ export async function assertActiveLicense(client, accountId, requiredCapability 
     return activeLic;
   }
 
-  // Check if this accountId exists in accounts or licenses table
-  const checkRes = await runner.query(
-    `SELECT
-       EXISTS(SELECT 1 FROM accounts WHERE account_id = $1) AS has_account,
-       EXISTS(SELECT 1 FROM licenses WHERE account_id = $1) AS has_any_license`,
-    [accountId]
-  );
-  const { has_account: hasAccount, has_any_license: hasAnyLicense } = checkRes.rows[0] || {};
-
-  if (hasAccount || hasAnyLicense) {
-    const err = new Error('Active valid license required to perform this operation');
-    // @ts-ignore
-    err.status = 403;
-    // @ts-ignore
-    err.code = 'BE_PERM_LICENSE_EXPIRED';
-    throw err;
-  }
-
-  return null;
+  // Fail closed when no active valid license exists (including unknown accountId).
+  const err = new Error('Active valid license required to perform this operation');
+  // @ts-ignore
+  err.status = 403;
+  // @ts-ignore
+  err.code = 'BE_PERM_LICENSE_EXPIRED';
+  throw err;
 }
 

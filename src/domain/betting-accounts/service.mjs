@@ -13,6 +13,9 @@ import {
   getCredentialsForDecryption
 } from './repository.mjs';
 import { assertActiveLicense } from '../licensing/service.mjs';
+import { rootLogger } from '../../utils/Logger.mjs';
+
+const vaultLogger = rootLogger.child({ component: 'BettingAccountsVault' });
 
 /**
  * Master key for AEAD AES-256-GCM encryption of stored betting passwords.
@@ -28,6 +31,7 @@ function getMasterVaultKey() {
 
 /**
  * Safely decrypts a stored betting account row's password for authoritative Control Plane hydration.
+ * Logs a structured warning (never secrets) if ciphertext exists but decryption fails.
  * Returns empty string if decryption fails or columns are absent.
  * @param {string} accountId
  * @param {any} row
@@ -41,7 +45,14 @@ export function tryDecryptAccountPassword(accountId, row) {
     const aad = Buffer.from(`${accountId}:${row.platform_display_name}:${row.account_username}`);
     const decryptedBuf = decrypt(getMasterVaultKey(), row.password_iv, row.account_password_encrypted, row.password_tag, aad);
     return decryptedBuf.toString('utf8');
-  } catch {
+  } catch (err) {
+    vaultLogger.warn({
+      event: 'vault_password_decrypt_failed',
+      accountId,
+      bettingAccountId: row?.id || null,
+      platform: row?.platform_display_name || null,
+      errMessage: err?.message || 'unknown'
+    }, 'Failed to decrypt stored betting account password during snapshot hydration');
     return '';
   }
 }

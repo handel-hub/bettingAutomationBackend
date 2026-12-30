@@ -1,6 +1,6 @@
 // @ts-check
 import { Router } from 'express';
-import { operatorAuth } from '../middleware/operator-auth.mjs';
+import { requireOperationalSession } from '../middleware/operator-auth.mjs';
 import {
   listBettingAccounts,
   createBettingAccount,
@@ -12,7 +12,11 @@ import {
 import { broadcast } from '../../websocket/server.mjs';
 
 const router = Router();
-router.use(operatorAuth);
+router.use(requireOperationalSession);
+router.use((_req, res, next) => {
+  res.setHeader('Cache-Control', 'no-store');
+  next();
+});
 
 // GET /api/v1/accounts - Paginated & filtered account list
 router.get('/', async (req, res, next) => {

@@ -12,7 +12,9 @@ const LOCKOUT_THRESHOLDS = [
 const LOCKOUT_ATTEMPT_LIMIT = 5;
 
 /**
- * Perform lockout checks and credential verification
+ * Perform lockout checks and credential verification.
+ * NOTE: Intentionally leaves PENDING_DELETION handling to callers (e.g. authenticate.mjs)
+ * so they can return 403 ACCOUNT_PENDING_DELETION with deletionScheduledAt instead of 401.
  * @param {any} account 
  * @param {string} password 
  * @returns {Promise<{ success: boolean; locked?: boolean; lockoutExpiresAt?: Date | null; newCount?: number }>}

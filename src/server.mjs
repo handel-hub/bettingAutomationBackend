@@ -51,6 +51,22 @@ import { getKmsAdapter } from './crypto/kms-adapter.mjs';
 const app = express();
 const sysLogger = rootLogger.child({ component: 'Server' });
 
+// Configure trusted proxy hops so rate limiters and audit logs see real client IPs behind Nginx/Caddy.
+const trustProxyRaw = process.env.TRUST_PROXY_HOPS;
+if (trustProxyRaw !== undefined && trustProxyRaw !== '') {
+  const parsedHops = Number(trustProxyRaw);
+  app.set(
+    'trust proxy',
+    Number.isInteger(parsedHops) && parsedHops >= 0
+      ? parsedHops
+      : trustProxyRaw === 'true'
+        ? 1
+        : trustProxyRaw
+  );
+} else if (process.env.NODE_ENV === 'production') {
+  app.set('trust proxy', 1);
+}
+
 app.use(requestTracer);
 app.use(helmet());
 
@@ -223,10 +239,9 @@ export async function gracefulShutdown(signal = 'SIGTERM') {
   isShuttingDown = true;
   sysLogger.info({ event: 'shutdown_initiated', signal }, `Received ${signal}, initiating graceful shutdown`);
 
-  // 1. Stop background workers
+  // 1. Stop background workers and wait (bounded) for in-flight work before closing DB pool
   try {
-    stopWorker();
-    stopScheduler();
+    await Promise.allSettled([stopWorker(10000), stopScheduler(10000)]);
   } catch (err) {
     sysLogger.error({ event: 'shutdown_worker_error', err }, 'Error stopping workers during shutdown');
   }

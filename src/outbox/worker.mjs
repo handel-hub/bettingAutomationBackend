@@ -504,11 +504,33 @@ export async function processOutboxEvent(event) {
   });
 }
 
-export function stopWorker() {
+/** @type {Promise<void> | null} */
+let activeDrainPromise = null;
+
+/**
+ * Stop scheduling new outbox drain cycles and wait (bounded) for any active cycle to finish.
+ * @param {number} [drainTimeoutMs=10000]
+ * @returns {Promise<void>}
+ */
+export async function stopWorker(drainTimeoutMs = 10000) {
   if (workerInterval) {
     clearInterval(workerInterval);
     workerInterval = null;
     outboxLogger.info({ event: 'outbox_worker_stopped' }, 'Outbox worker stopped');
+  }
+  if (activeDrainPromise) {
+    let timer;
+    try {
+      await Promise.race([
+        activeDrainPromise,
+        new Promise((resolve) => {
+          timer = setTimeout(resolve, drainTimeoutMs);
+          if (typeof timer.unref === 'function') timer.unref();
+        })
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
   }
 }
 
@@ -516,58 +538,63 @@ export function startWorker() {
   outboxLogger.info({ event: 'outbox_worker_started', workerId: WORKER_ID }, `Starting Outbox Worker ${WORKER_ID}`);
   let isRunning = false;
 
-  const runDrainCycle = async () => {
+  const runDrainCycle = () => {
     if (isRunning) return;
     isRunning = true;
-    try {
-      let drained = 0;
-      while (drained < 10) {
-        const event = await claimNextEvent();
-        if (!event) break;
-        drained++;
+    const cyclePromise = (async () => {
+      try {
+        let drained = 0;
+        while (drained < 10) {
+          const event = await claimNextEvent();
+          if (!event) break;
+          drained++;
 
-        const start = performance.now();
-        let success = false;
-        let lastError = null;
-
-        try {
-          success = await processOutboxEvent(event);
-        } catch (procErr) {
-          lastError = procErr.message;
-          outboxLogger.error({
-            event: 'outbox_event_processing_error',
-            eventId: event.event_id,
-            eventType: event.event_type,
-            procErr
-          }, `Error processing outbox event ${event.event_id}: ${procErr.message}`);
-          success = false;
-        } finally {
-          const elapsed = performance.now() - start;
-          metrics.recordOutboxEvent(event.event_type, elapsed, success);
+          const start = performance.now();
+          let success = false;
+          let lastError = null;
 
           try {
-            await completeEvent(event.event_id, success, lastError);
-            outboxLogger.info({
-              event: 'outbox_event_completed',
+            success = await processOutboxEvent(event);
+          } catch (procErr) {
+            lastError = procErr.message;
+            outboxLogger.error({
+              event: 'outbox_event_processing_error',
               eventId: event.event_id,
               eventType: event.event_type,
-              success,
-              durationMs: Math.round(elapsed * 100) / 100
-            }, `Completed outbox event ${event.event_id} (${success ? 'DELIVERED' : 'RETRY'}) in ${elapsed.toFixed(1)}ms`);
-          } catch (completeErr) {
-            outboxLogger.error({
-              event: 'outbox_complete_event_error',
-              eventId: event.event_id,
-              completeErr
-            }, `Failed to complete outbox event ${event.event_id}: ${completeErr.message}`);
+              procErr
+            }, `Error processing outbox event ${event.event_id}: ${procErr.message}`);
+            success = false;
+          } finally {
+            const elapsed = performance.now() - start;
+            metrics.recordOutboxEvent(event.event_type, elapsed, success);
+
+            try {
+              await completeEvent(event.event_id, success, lastError);
+              outboxLogger.info({
+                event: 'outbox_event_completed',
+                eventId: event.event_id,
+                eventType: event.event_type,
+                success,
+                durationMs: Math.round(elapsed * 100) / 100
+              }, `Completed outbox event ${event.event_id} (${success ? 'DELIVERED' : 'RETRY'}) in ${elapsed.toFixed(1)}ms`);
+            } catch (completeErr) {
+              outboxLogger.error({
+                event: 'outbox_complete_event_error',
+                eventId: event.event_id,
+                completeErr
+              }, `Failed to complete outbox event ${event.event_id}: ${completeErr.message}`);
+            }
           }
         }
+      } catch (err) {
+        outboxLogger.error({ event: 'outbox_worker_loop_error', err }, `Outbox worker loop error: ${err.message}`);
+      } finally {
+        isRunning = false;
+        activeDrainPromise = null;
       }
-    } catch (err) {
-      outboxLogger.error({ event: 'outbox_worker_loop_error', err }, `Outbox worker loop error: ${err.message}`);
-    } finally {
-      isRunning = false;
-    }
+    })();
+    activeDrainPromise = cyclePromise;
+    return cyclePromise;
   };
 
   workerInterval = setInterval(runDrainCycle, 5000);

@@ -105,18 +105,6 @@ router.get('/tickets', async (req, res, next) => {
   }
 });
 
-// POST /api/v1/support/tickets - Create ticket
-router.post('/tickets', async (req, res, next) => {
-  try {
-    // @ts-ignore
-    const accountId = req.accountId;
-    const result = await createTicket(accountId, req.body);
-    res.status(201).json(result);
-  } catch (err) {
-    next(err);
-  }
-});
-
 // POST /api/v1/support/attachments - Upload diagnostic attachment
 router.post('/attachments', async (req, res, next) => {
   try {
