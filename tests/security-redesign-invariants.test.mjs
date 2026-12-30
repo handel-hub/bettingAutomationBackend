@@ -277,7 +277,7 @@ test('System-Wide Security Redesign Invariant Suite (SEC-INV-01 through SEC-INV-
 
     // 2. Enforce max_accounts limit from license in createBettingAccount
     await pool.query(
-      "UPDATE licenses SET limits = jsonb_set(COALESCE(limits, '{}'::jsonb), '{max_accounts}', '1') WHERE account_id = $1 AND status = 'VALID'",
+      "UPDATE licenses SET limits = jsonb_set(jsonb_set(COALESCE(limits, '{}'::jsonb), '{max_accounts}', '1'), '{maxBettingAccounts}', '1') WHERE account_id = $1 AND status = 'VALID'",
       [TESTER_ACCOUNT_ID]
     );
     // Ensure at least 1 betting account exists
